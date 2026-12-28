@@ -2,7 +2,7 @@
  * ?selftest tries each way of running the tracker on a drawn scene with a known answer. Results are kept between
  * visits, so when Safari closes the page the crash is recorded and the test goes on with the next one.
  */
-import { MASK, type FrameMasks } from './censor';
+import { MASK, drawCensored, type FrameMasks } from './censor';
 import { Engine } from './engine';
 import { MODES, isMode, loadModel, type Mode } from './models';
 import { stage } from './trail';
@@ -115,6 +115,12 @@ async function one(mode: Mode, say: (text: string) => void): Promise<string> {
   const t = performance.now();
   const engine = await Engine.create(model, mode);
   const start = performance.now() - t;
+  const picture = document.createElement('canvas');
+  picture.width = W;
+  picture.height = H / 2;
+  picture.setAttribute('role', 'img');
+  picture.setAttribute('aria-label', `${label}: first and last test frame`);
+  document.getElementById('testPictures')!.append(picture);
   const times: number[] = [];
   const matches: number[] = [];
   const total = FRAMES[mode];
@@ -125,12 +131,22 @@ async function one(mode: Mode, say: (text: string) => void): Promise<string> {
       if (i === 0)
         engine.start([
           { who: 'a', x: 170 / W, y: 620 / H },
-          { who: 'a', x: 170 / W, y: 350 / H },
+          { who: 'a', x: 170 / W, y: 370 / H },
+          { who: 'a', x: 170 / W, y: 980 / H },
           { who: 'b', x: 1 - 170 / W, y: 620 / H },
+          { who: 'b', x: 1 - 170 / W, y: 980 / H },
         ]);
       const m = await engine.next(s.canvas);
       times.push(engine.took);
       matches.push(match(m, s.truth));
+      if (i === 0 || i === total - 1) {
+        // First and last frame side by side: A hidden, both outlines on.
+        const out = document.createElement('canvas');
+        out.width = W / 2;
+        out.height = H / 2;
+        drawCensored(out.getContext('2d')!, s.canvas, m, { style: 'mosaic', margin: 2, outlines: true });
+        picture.getContext('2d')!.drawImage(out, i === 0 ? 0 : W / 2, 0);
+      }
       say(`${label}: frame ${i + 1} of ${total}, ${Math.round(engine.took)} ms`);
       await new Promise((r) => setTimeout(r));
     }
