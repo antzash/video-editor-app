@@ -9,9 +9,11 @@
  *
  * One encoder pass per frame is shared by every tracked person.
  */
-import * as ort from 'onnxruntime-web/webgpu';
+// The JSPI build, on purpose. The default WebGPU build ("asyncify") makes Safari's WebAssembly compiler use so much
+// memory that iOS ends the page: WebKit bug 304810.
+import * as ort from 'onnxruntime-web/jspi';
 import constants from './constants.json';
-import type { GraphName } from './models';
+import type { GraphName, GraphSource } from './models';
 
 export const SIDE = 1024;
 export const MASK = 256;
@@ -86,16 +88,16 @@ export class Tracker {
   ) {}
 
   static async create(
-    models: Record<GraphName, Uint8Array>,
+    source: GraphSource,
     backend: Backend,
     onStep: (name: GraphName) => void,
   ): Promise<Tracker> {
     ort.env.logLevel = 'error';
     ort.env.wasm.numThreads = 1; // GitHub Pages cannot send the headers that threads need.
     const gpu = backend === 'webgpu';
-    const open = (name: GraphName, onGpu: string[]) => {
+    const open = async (name: GraphName, onGpu: string[]) => {
       onStep(name);
-      return ort.InferenceSession.create(models[name], {
+      return ort.InferenceSession.create(await source(name), {
         executionProviders: gpu ? ['webgpu', 'wasm'] : ['wasm'],
         // Big tensors that only feed the next graph stay on the GPU.
         ...(gpu && onGpu.length

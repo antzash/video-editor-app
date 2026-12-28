@@ -34,7 +34,10 @@ export async function modelsAreCached(): Promise<boolean> {
   return hits.every(Boolean);
 }
 
-export async function loadModels(onProgress: (fraction: number) => void): Promise<Record<GraphName, Uint8Array>> {
+/** Reads one graph's bytes. Only graphs the cache refused are held in memory, so starting the model stays small. */
+export type GraphSource = (name: GraphName) => Promise<Uint8Array>;
+
+export async function loadModels(onProgress: (fraction: number) => void): Promise<GraphSource> {
   const cache = await openCache();
   const done: Record<string, number> = {};
   const size: Record<string, number> = { ...APPROX };
@@ -43,43 +46,45 @@ export async function loadModels(onProgress: (fraction: number) => void): Promis
     onProgress(Math.min(1, GRAPHS.reduce((s, g) => s + (done[g] ?? 0), 0) / total));
   };
 
-  const out = {} as Record<GraphName, Uint8Array>;
+  const held = new Map<GraphName, Uint8Array>();
   for (const name of GRAPHS) {
-    const hit = await cache?.match(url(name));
-    if (hit) {
-      out[name] = new Uint8Array(await hit.arrayBuffer());
-    } else {
-      const res = await fetch(url(name), { credentials: 'omit', referrerPolicy: 'no-referrer' });
-      if (!res.ok || !res.body) throw new Error(`Model download failed (${name}: HTTP ${res.status})`);
-      const stated = Number(res.headers.get('content-length'));
-      if (stated > 0) size[name] = stated;
-      const chunks: Uint8Array[] = [];
-      let bytes = 0;
-      const reader = res.body.getReader();
-      for (;;) {
-        const { done: end, value } = await reader.read();
-        if (end) break;
-        chunks.push(value);
-        bytes += value.length;
-        done[name] = bytes;
-        report();
-      }
-      const data = new Uint8Array(bytes);
-      let at = 0;
-      for (const c of chunks) {
-        data.set(c, at);
-        at += c.length;
-      }
-      out[name] = data;
-      try {
-        await cache?.put(url(name), new Response(data));
-      } catch {
-        /* Storage full: carry on with the copy in memory. */
-      }
+    if (await cache?.match(url(name))) {
+      done[name] = size[name];
+      report();
+      continue;
     }
-    done[name] = size[name] = out[name].length;
+    const res = await fetch(url(name), { credentials: 'omit', referrerPolicy: 'no-referrer' });
+    if (!res.ok || !res.body) throw new Error(`Model download failed (${name}: HTTP ${res.status})`);
+    const stated = Number(res.headers.get('content-length'));
+    if (stated > 0) size[name] = stated;
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    let bytes = 0;
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done: end, value } = await reader.read();
+      if (end) break;
+      chunks.push(value);
+      bytes += value.length;
+      done[name] = bytes;
+      report();
+    }
+    const blob = new Blob(chunks);
+    try {
+      if (!cache) throw new Error('no cache');
+      await cache.put(url(name), new Response(blob));
+    } catch {
+      held.set(name, new Uint8Array(await blob.arrayBuffer()));
+    }
+    done[name] = size[name] = bytes;
     report();
   }
   void navigator.storage?.persist?.().catch(() => false);
-  return out;
+  return async (name) => {
+    const data = held.get(name);
+    held.delete(name);
+    if (data) return data;
+    const hit = await cache?.match(url(name));
+    if (!hit) throw new Error(`The browser dropped part of the model (${name}). Reload to download it again.`);
+    return new Uint8Array(await hit.arrayBuffer());
+  };
 }

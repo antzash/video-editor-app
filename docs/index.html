@@ -12,8 +12,8 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./icon.png">
 <link rel="icon" href="./icon.png">
-  <script type="module" crossorigin src="./assets/index-70QU0Qy4.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-C96Xxvif.css">
+  <script type="module" crossorigin src="./assets/index-Dk0Wjk6J.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-AmLHdiPA.css">
 </head>
 <body>
 <main>
@@ -27,7 +27,17 @@
     <p id="busy" hidden></p>
   </section>
 
+  <section id="p-test" hidden>
+    <h2>Self-test</h2>
+    <p id="testText" class="log">Starting</p>
+    <button id="testCopy" class="main">Copy test report</button>
+  </section>
+
   <section id="p-model" hidden>
+    <div id="crash" hidden>
+      <p id="crashText" class="warn"></p>
+      <button id="crashCopy">Copy details</button>
+    </div>
     <h2>Get the tracking model</h2>
     <p>62 MB, downloaded once. After that, videos are read and tracked on this phone and are never uploaded.</p>
     <progress id="bar" max="1" value="0" hidden></progress>

@@ -53,4 +53,4 @@ progress { width: 100%; height: 8px; margin: 8px 0 14px; accent-color: var(--a);
 dl { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; margin: 0 0 18px; }
 dt { color: var(--soft); }
 dd { margin: 0; text-align: right; }
-#errText { overflow-wrap: anywhere; white-space: pre-wrap; }
+#errText, .log { overflow-wrap: anywhere; white-space: pre-wrap; }

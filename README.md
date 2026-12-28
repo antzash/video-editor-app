@@ -2,7 +2,7 @@
 
 Hides one person in a video while leaving another visible. Everything runs in the browser on your device.
 
-**Status: tracking test (0.1).** It tracks a short clip, shows the censored preview and measures speed. Export and
+**Status: tracking test (0.2).** It tracks a short clip, shows the censored preview and measures speed. Export and
 hand correction are not built yet.
 
 ## Privacy
@@ -17,7 +17,10 @@ hand correction are not built yet.
     npm run dev      # local
     npm run build    # type-checks, writes docs/ (served by GitHub Pages)
 
-`?backend=wasm` runs on the CPU. It is slow and only for checking.
+Needs WebGPU and WebAssembly JSPI: iOS 27 or later, or a current Chrome or Edge. The engine's other WebGPU build
+crashes iPhones (WebKit bug 304810), so it is not used.
+
+`?selftest` runs the model on a drawn scene and reports accuracy and speed. `?backend=wasm` runs on the CPU. It is slow and only for checking.
 
 ## Layout
 
