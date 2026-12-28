@@ -60,3 +60,4 @@ dd { margin: 0; text-align: right; }
 summary { min-height: 48px; display: flex; align-items: center; color: var(--soft); cursor: pointer; }
 #p-result h2 { margin-top: 24px; }
 #p-mark .fine { text-align: center; }
+.seg.flow { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; }

@@ -7,15 +7,17 @@ export interface FrameMasks {
   /** Above 0 inside the person, up to 127; below 0 outside, down to -127. Null when not found. */
   a: Int8Array | null;
   b: Int8Array | null;
-  /** Brush strokes: 1 hides, 2 shows. They win over everything else. */
+  /** Brush strokes: 1 hides, 2 shows (and keeps sharp), 3 only blurs. They win over the tracker. */
   paint?: Int8Array | null;
 }
 export interface Look {
-  style: 'mosaic' | 'solid';
+  style: 'mosaic' | 'glow';
   margin: number;
   /** Mosaic blocks along the longer side; fewer hides more. */
   blocks: number;
   outlines: boolean;
+  /** 0 leaves the background alone; 1 to 5 blur everything except person B, more each step. */
+  blur: number;
 }
 
 export const COLORS = { a: [255, 107, 74], b: [82, 196, 255] } as const;
@@ -44,7 +46,18 @@ export function hideMask(m: FrameMasks, margin: number): Int8Array | null {
   const auto = trackedMask(m, margin);
   if (!m.paint) return auto;
   const out = auto?.slice() ?? new Int8Array(MASK * MASK).fill(-127);
-  for (let i = 0; i < out.length; i++) if (m.paint[i]) out[i] = m.paint[i] === 1 ? 127 : -127;
+  for (let i = 0; i < out.length; i++) {
+    if (m.paint[i] === 1) out[i] = 127;
+    else if (m.paint[i] === 2) out[i] = -127;
+  }
+  return out;
+}
+
+/** What stays sharp when the background is blurred: person B, with brush strokes. */
+function keepMask(m: FrameMasks): Int8Array | null {
+  if (!m.paint) return m.b;
+  const out = m.b?.slice() ?? new Int8Array(MASK * MASK).fill(-127);
+  for (let i = 0; i < out.length; i++) if (m.paint[i]) out[i] = m.paint[i] === 2 ? 127 : -127;
   return out;
 }
 
@@ -102,31 +115,110 @@ function stencil(mask: Int8Array, w: number, h: number, color: readonly number[]
   return maskCanvas;
 }
 
-/** Draws the frame with person A hidden. */
+const steps: HTMLCanvasElement[] = [];
+/** Smooth blur by halving the picture `levels` times and doubling it back. Canvas filters are missing in Safari. */
+function soften(source: HTMLCanvasElement, levels: number): HTMLCanvasElement {
+  let from = source;
+  const pass = (n: number, w: number, h: number) => {
+    const to = (steps[n] ??= document.createElement('canvas'));
+    to.width = w;
+    to.height = h;
+    const c = to.getContext('2d')!;
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(from, 0, 0, w, h);
+    from = to;
+  };
+  const size = (n: number): [number, number] => [
+    Math.max(1, Math.round(source.width / 2 ** n)),
+    Math.max(1, Math.round(source.height / 2 ** n)),
+  ];
+  for (let n = 1; n <= levels; n++) pass(n, ...size(n));
+  for (let n = levels - 1; n >= 0; n--) pass(20 + n, ...size(n));
+  return from;
+}
+
+/** Fits a blur to the picture, so preview and export look the same. */
+const levelsFor = (w: number, h: number, share: number) => Math.max(1, Math.round(Math.log2(Math.max(w, h) * share)));
+
+function clear(canvas: HTMLCanvasElement, w: number, h: number): CanvasRenderingContext2D {
+  canvas.width = w;
+  canvas.height = h;
+  return canvas.getContext('2d')!;
+}
+const tint = (c: CanvasRenderingContext2D, color: string) => {
+  c.globalCompositeOperation = 'source-in';
+  c.fillStyle = color;
+  c.fillRect(0, 0, c.canvas.width, c.canvas.height);
+};
+
+const halo = document.createElement('canvas');
+
+/**
+ * A soft white-pink light in the shape of the mask. Inside it is fully opaque and made from the mask alone, so nothing
+ * of the picture shows through. The light around it stays off person B.
+ */
+function drawGlow(ctx: CanvasRenderingContext2D, hide: Int8Array, b: Int8Array | null): void {
+  const { width: w, height: h } = ctx.canvas;
+  const l = clear(layer, w, h);
+  l.drawImage(stencil(hide, w, h, [255, 255, 255]), 0, 0);
+  const soft = soften(layer, levelsFor(w, h, 0.02));
+
+  const o = clear(halo, w, h);
+  o.drawImage(soft, 0, 0);
+  o.drawImage(soft, 0, 0); // twice, for a stronger light close to the edge
+  tint(o, '#ffc9da');
+  if (b) {
+    o.globalCompositeOperation = 'destination-out';
+    o.drawImage(stencil(b, w, h, [0, 0, 0]), 0, 0);
+  }
+  ctx.drawImage(halo, 0, 0);
+
+  tint(l, '#ffd6e3');
+  const core = clear(halo, w, h);
+  core.drawImage(soft, 0, 0);
+  tint(core, '#fffafb');
+  l.globalCompositeOperation = 'source-atop'; // the opaque pink below keeps the inside solid
+  l.drawImage(halo, 0, 0);
+  ctx.drawImage(layer, 0, 0);
+}
+
+function drawMosaic(ctx: CanvasRenderingContext2D, frame: CanvasImageSource, hide: Int8Array, blocks: number): void {
+  const { width: w, height: h } = ctx.canvas;
+  const block = Math.max(w, h) / blocks;
+  const s = clear(small, Math.max(1, Math.round(w / block)), Math.max(1, Math.round(h / block)));
+  s.imageSmoothingQuality = 'high';
+  s.drawImage(frame, 0, 0, small.width, small.height);
+  const l = clear(layer, w, h);
+  l.drawImage(stencil(hide, w, h, [12, 12, 14]), 0, 0);
+  l.globalCompositeOperation = 'source-in';
+  l.imageSmoothingEnabled = false;
+  l.drawImage(small, 0, 0, w, h);
+  ctx.drawImage(layer, 0, 0);
+}
+
+/** Draws the frame with person A hidden and, if asked, everything except person B blurred. */
 export function drawCensored(ctx: CanvasRenderingContext2D, frame: CanvasImageSource, m: FrameMasks, look: Look): void {
   const { width: w, height: h } = ctx.canvas;
-  ctx.drawImage(frame, 0, 0, w, h);
   const hide = hideMask(m, look.margin);
-  if (hide) {
-    const cut = stencil(hide, w, h, [12, 12, 14]);
-    if (look.style === 'solid') {
-      ctx.drawImage(cut, 0, 0);
-    } else {
-      const block = Math.max(w, h) / look.blocks;
-      small.width = Math.max(1, Math.round(w / block));
-      small.height = Math.max(1, Math.round(h / block));
-      const s = small.getContext('2d')!;
-      s.imageSmoothingQuality = 'high';
-      s.drawImage(frame, 0, 0, small.width, small.height);
-      layer.width = w;
-      layer.height = h;
-      const l = layer.getContext('2d')!;
-      l.drawImage(cut, 0, 0);
+  const cover = () => {
+    if (!hide) return;
+    if (look.style === 'glow') drawGlow(ctx, hide, m.b);
+    else drawMosaic(ctx, frame, hide, look.blocks);
+  };
+  ctx.drawImage(frame, 0, 0, w, h);
+  cover();
+  if (look.blur > 0) {
+    // A is covered before the blur, so A's colours cannot bleed into the background.
+    ctx.drawImage(soften(ctx.canvas, levelsFor(w, h, 0.006 * 2 ** (look.blur - 1))), 0, 0);
+    const keep = keepMask(m);
+    if (keep) {
+      const l = clear(layer, w, h);
+      l.drawImage(stencil(keep, w, h, [0, 0, 0]), 0, 0);
       l.globalCompositeOperation = 'source-in';
-      l.imageSmoothingEnabled = false;
-      l.drawImage(small, 0, 0, w, h);
+      l.drawImage(frame, 0, 0, w, h);
       ctx.drawImage(layer, 0, 0);
     }
+    cover();
   }
   if (look.outlines) drawOutlines(ctx, m);
 }

@@ -9,7 +9,7 @@ export interface Shot {
   time: number;
   a: Uint8Array | null;
   b: Uint8Array | null;
-  /** Brush strokes: 1 hides, 2 shows, 0 leaves the tracker's choice. */
+  /** Brush strokes: 1 hides, 2 shows, 3 blurs, 0 leaves the tracker's choice. */
   paint: Uint8Array | null;
 }
 
@@ -40,8 +40,15 @@ export class Project {
   shots: Shot[] = [];
   private undoStack: { index: number; paint: Uint8Array | null }[][] = [];
 
-  add(index: number, time: number, masks: FrameMasks): void {
-    this.shots[index] = { time, a: squeeze(masks.a), b: squeeze(masks.b), paint: this.shots[index]?.paint ?? null };
+  /** Stores a tracked frame. A person who was not followed this time keeps the mask from before. */
+  add(index: number, time: number, masks: FrameMasks, followed: { a: boolean; b: boolean }): void {
+    const old = this.shots[index];
+    this.shots[index] = {
+      time,
+      a: followed.a ? squeeze(masks.a) : (old?.a ?? null),
+      b: followed.b ? squeeze(masks.b) : (old?.b ?? null),
+      paint: old?.paint ?? null,
+    };
   }
 
   /** Neither tracked nor painted: nothing is hidden here unless the gap is short. */
@@ -50,11 +57,11 @@ export class Project {
     return !s.a && !s.paint?.some((v, k) => k % 2 === 0 && v === 1);
   }
 
-  private neighbour(i: number, step: 1 | -1): Uint8Array | null {
+  private neighbour(i: number, step: 1 | -1, who: 'a' | 'b' = 'a'): Uint8Array | null {
     for (let k = 1; k <= SHORT_GAP; k++) {
       const s = this.shots[i + k * step];
       if (!s) return null;
-      if (s.a) return s.a;
+      if (s[who]) return s[who];
     }
     return null;
   }
@@ -65,16 +72,20 @@ export class Project {
 
   masks(i: number): FrameMasks {
     const s = this.shots[i];
-    let a = s.a && expand(s.a);
-    if (!a) {
-      const before = this.neighbour(i, -1);
-      const after = this.neighbour(i, 1);
-      if (before && after) {
-        const other = expand(after);
-        a = expand(before).map((v, k) => Math.max(v, other[k]));
-      }
-    }
-    return { a, b: s.b && expand(s.b), paint: s.paint && expand(s.paint) };
+    const get = (who: 'a' | 'b'): Int8Array | null => {
+      const own = s[who];
+      if (own) return expand(own);
+      const before = this.neighbour(i, -1, who);
+      const after = this.neighbour(i, 1, who);
+      if (!before || !after) return null;
+      const other = expand(after);
+      return expand(before).map((v, k) => Math.max(v, other[k]));
+    };
+    return { a: get('a'), b: get('b'), paint: s.paint && expand(s.paint) };
+  }
+
+  get hasB(): boolean {
+    return this.shots.some((s) => s.b);
   }
 
   /** Puts one brush stroke on `count` frames from `index`. */

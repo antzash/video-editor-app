@@ -12,8 +12,8 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./icon.png">
 <link rel="icon" href="./icon.png">
-  <script type="module" crossorigin src="./assets/index-828vTeRz.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-CtPATN9O.css">
+  <script type="module" crossorigin src="./assets/index-Bh3b2HTz.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-Bk063uem.css">
 </head>
 <body>
 <main>
@@ -92,9 +92,10 @@
   </section>
 
   <section id="p-brush" hidden>
-    <div class="seg" role="radiogroup" aria-label="Brush">
+    <div class="seg flow" role="radiogroup" aria-label="Brush">
       <label class="a"><input type="radio" name="brush" value="1" checked><span>Hide more</span></label>
       <label><input type="radio" name="brush" value="2"><span>Show again</span></label>
+      <label id="brushBlur" hidden><input type="radio" name="brush" value="3"><span>Blur</span></label>
     </div>
     <p>Paint on the picture. Use two fingers to zoom in.</p>
     <label class="row" for="size"><span>Brush size</span></label>
@@ -120,7 +121,7 @@
     <h2>Look</h2>
     <div class="seg" role="radiogroup" aria-label="Censor style">
       <label><input type="radio" name="style" value="mosaic" checked><span>Mosaic</span></label>
-      <label><input type="radio" name="style" value="solid"><span>Solid</span></label>
+      <label><input type="radio" name="style" value="glow"><span>Glow</span></label>
     </div>
     <div id="blockBox">
       <label class="row" for="blocks"><span>Block size</span></label>
@@ -129,6 +130,14 @@
     <label class="row" for="margin"><span>Safety margin</span><output id="marginOut">2</output></label>
     <input id="margin" type="range" min="0" max="8" step="1" value="2">
     <label class="row" for="outlines"><span>Show tracking outlines</span><input id="outlines" type="checkbox"></label>
+    <h2>Background</h2>
+    <label class="row" for="blurOn"><span>Focus on Person B</span><input id="blurOn" type="checkbox"></label>
+    <p id="blurNote" class="fine">Blurs everything else and keeps Person B sharp. Person A stays hidden as chosen above.</p>
+    <p id="blurHint" class="fine" hidden>To use this, go to the first frame, choose “Tap again from here” and tap Person B.</p>
+    <div id="blurBox" hidden>
+      <label class="row" for="blur"><span>Blur strength</span></label>
+      <input id="blur" type="range" min="1" max="5" step="1" value="3">
+    </div>
     <h2>Export</h2>
     <div class="seg" role="radiogroup" aria-label="Sound">
       <label><input type="radio" name="sound" value="on" checked><span>Keep sound</span></label>

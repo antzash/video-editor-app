@@ -8,7 +8,7 @@ import { lastCrash, stage } from './trail';
 import { MAX_FPS, openClip, type Clip } from './video';
 import { Zoom } from './zoom';
 
-const VERSION = '0.5';
+const VERSION = '0.6';
 const MAX_TAPS = 8;
 /** Mosaic blocks along the longer side, from fine to coarse. */
 const BLOCKS = [40, 32, 24, 18, 13, 9];
@@ -207,11 +207,13 @@ function drawMark(): void {
   }
   $('fromOut').textContent = clock(Number(from.value));
   $('toOut').textContent = clock(Number(to.value));
-  $<HTMLButtonElement>('track').disabled = !tapped('a');
+  $<HTMLButtonElement>('track').disabled = !tapped('a') && (retapAt === null || !tapped('b'));
   $<HTMLButtonElement>('undo').disabled = $<HTMLButtonElement>('clear').disabled = !taps.length;
   $('hint').textContent =
     taps.length >= MAX_TAPS
       ? 'That is all 8 taps. Undo one to move it. Small misses can be fixed by brush later.'
+      : retapAt !== null
+        ? 'Tap the person that went wrong, or both. Anyone you do not tap keeps their tracking from before.'
       : !tapped('a')
         ? 'Tap Person A: face, top, legs and each hand. Use two fingers to zoom in.'
         : !tapped('b')
@@ -271,7 +273,8 @@ async function track(): Promise<void> {
   const first = retapAt ?? 0;
   const old = project.shots;
   const expected = retapAt === null ? framesToTrack() : old.length - first;
-  const people = Number(tapped('a')) + Number(tapped('b'));
+  const followed = { a: tapped('a'), b: tapped('b') };
+  const people = Number(followed.a) + Number(followed.b);
   openRun('Starting', 'Stop here');
   status('Tracking');
   if (retapAt === null) project = new Project();
@@ -291,7 +294,7 @@ async function track(): Promise<void> {
       if (index % 10 === 0) stage(`tracking, frame ${index + 1} of ${c.sourceWidth}x${c.sourceHeight} ${c.codec}`);
       const masks = await model.next(picture);
       follow.push(model.took);
-      target.add(index++, time, masks);
+      target.add(index++, time, masks, followed);
       total.push(performance.now() - mark);
       // The preview is only refreshed now and then: drawing it costs time too.
       if (performance.now() - drawn > 400) {
@@ -361,9 +364,20 @@ function describeSpeed(total: number[], read: number[], follow: number[], people
 
 // ---- Reviewing --------------------------------------------------------------------------------------------------
 
+function refreshLook(): void {
+  $('blockBox').hidden = picked('style') !== 'mosaic';
+  $('blurBox').hidden = !blurOn();
+  $('brushBlur').hidden = !blurOn();
+  if (!blurOn() && picked('brush') === '3') document.querySelector<HTMLInputElement>('input[name=brush][value="1"]')!.checked = true;
+}
+
 function openResult(): void {
   show('result');
   status('Check, then export');
+  $<HTMLInputElement>('blurOn').disabled = !project.hasB;
+  $('blurHint').hidden = project.hasB;
+  $('blurNote').hidden = !project.hasB;
+  refreshLook();
   refreshLost();
   void drawShot();
 }
@@ -384,21 +398,27 @@ function refreshLost(): void {
     s.fillStyle = !ok ? '#ffc857' : lost ? '#8a7440' : project.shots[i].paint ? '#ff6b4a' : '#4a4a52';
     s.fillRect(i, 0, 1, 10);
   }
-  $('lostBox').hidden = !open && !covered;
+  let withoutB = 0;
+  if (blurOn()) for (let i = 0; i < n; i++) if (!project.masks(i).b) withoutB++;
+  $('lostBox').hidden = !open && !covered && !withoutB;
   $('lostNext').hidden = !open;
   $('lost').textContent = [
     open && `Nothing is hidden in ${open} of ${n} frames, yellow in the bar, because Person A was not found. That is fine if A is out of the picture.`,
+    withoutB && `Person B was not found in ${withoutB} ${withoutB === 1 ? 'frame' : 'frames'}, so everything is blurred there.`,
     covered && `${covered} more ${covered === 1 ? 'frame is' : 'frames are'} covered using the frames around ${covered === 1 ? 'it' : 'them'}.`,
   ]
     .filter(Boolean)
     .join(' ');
 }
 
+const blurOn = () => $<HTMLInputElement>('blurOn').checked && project.hasB;
+
 function look(): Look {
   return {
     style: picked('style') as Look['style'],
     margin: Number($<HTMLInputElement>('margin').value),
     blocks: BLOCKS[Number($<HTMLInputElement>('blocks').value)],
+    blur: blurOn() ? Number($<HTMLInputElement>('blur').value) : 0,
     outlines: panel === 'brush' || $<HTMLInputElement>('outlines').checked,
   };
 }
@@ -676,12 +696,14 @@ on('retap', 'click', () => {
   openMark();
   void goTo(project.shots[retapAt].time);
 });
-for (const el of document.querySelectorAll('input[name=style], #outlines'))
+for (const el of document.querySelectorAll('input[name=style], #outlines, #blurOn'))
   el.addEventListener('change', () => {
-    $('blockBox').hidden = picked('style') !== 'mosaic';
+    refreshLook();
+    refreshLost();
     void drawShot();
   });
 on('blocks', 'input', () => void drawShot());
+on('blur', 'input', () => void drawShot());
 on('margin', 'input', () => {
   $('marginOut').textContent = $<HTMLInputElement>('margin').value;
   void drawShot();

@@ -146,7 +146,7 @@ async function one(mode: Mode, say: (text: string) => void): Promise<string> {
         const out = document.createElement('canvas');
         out.width = W / 2;
         out.height = H / 2;
-        drawCensored(out.getContext('2d')!, s.canvas, m, { style: 'mosaic', margin: 2, blocks: 24, outlines: true });
+        drawCensored(out.getContext('2d')!, s.canvas, m, { style: 'mosaic', margin: 2, blocks: 24, outlines: true, blur: 0 });
         picture.getContext('2d')!.drawImage(out, i === 0 ? 0 : W / 2, 0);
       }
       say(`${label}: frame ${i + 1} of ${total}, ${Math.round(engine.took)} ms`);

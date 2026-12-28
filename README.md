@@ -5,7 +5,9 @@ Hides one person in a video while leaving another visible. Everything runs in th
 Pick a video, tap the person to hide (A) and the person to keep (B), track, fix misses by brush or by tapping again
 from any frame, and export an MP4. Export is at most 1080p and 30 frames a second.
 
-Version 0.5. The tracker can miss parts, hands above all. Watch the result before sharing it.
+Censoring is a mosaic or a soft glow. “Focus on Person B” also blurs everything except B.
+
+Version 0.6. The tracker can miss parts, hands above all. Watch the result before sharing it.
 
 ## Privacy
 
