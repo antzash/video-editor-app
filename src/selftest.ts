@@ -7,12 +7,12 @@ import { Engine } from './engine';
 import { MODES, isMode, loadModel, type Mode } from './models';
 import { stage } from './trail';
 
-const KEY = 'censor-selftest-4'; // new number when results of older versions no longer count
+const KEY = 'censor-selftest-5'; // new number when results of older versions no longer count
 const W = 720;
 const H = 1280;
-const FRAMES: Record<Mode, number> = { gpu512: 40, gpu512full: 40, cpu512: 8, gpu1024: 40 };
+const FRAMES: Record<Mode, number> = { gpu512: 40, gpu512full: 40, cpu512: 8 };
 /** Most promising first, most memory-hungry last. */
-const ORDER: Mode[] = ['gpu512', 'gpu512full', 'gpu1024', 'cpu512'];
+const ORDER: Mode[] = ['gpu512', 'gpu512full', 'cpu512'];
 
 export type Results = Partial<Record<Mode, string>>;
 export function savedResults(): Results {
@@ -146,7 +146,7 @@ async function one(mode: Mode, say: (text: string) => void): Promise<string> {
         const out = document.createElement('canvas');
         out.width = W / 2;
         out.height = H / 2;
-        drawCensored(out.getContext('2d')!, s.canvas, m, { style: 'mosaic', margin: 2, outlines: true });
+        drawCensored(out.getContext('2d')!, s.canvas, m, { style: 'mosaic', margin: 2, blocks: 24, outlines: true });
         picture.getContext('2d')!.drawImage(out, i === 0 ? 0 : W / 2, 0);
       }
       say(`${label}: frame ${i + 1} of ${total}, ${Math.round(engine.took)} ms`);

@@ -2,8 +2,10 @@
 
 Hides one person in a video while leaving another visible. Everything runs in the browser on your device.
 
-**Status: tracking test (0.4).** It tracks a short clip, shows the censored preview and measures speed. Export and
-hand correction are not built yet.
+Pick a video, tap the person to hide (A) and the person to keep (B), track, fix misses by brush or by tapping again
+from any frame, and export an MP4. Export is at most 1080p and 30 frames a second.
+
+Version 0.5. The tracker can miss parts, hands above all. Watch the result before sharing it.
 
 ## Privacy
 
@@ -26,7 +28,10 @@ Needs WebGPU and WebAssembly JSPI: iOS 27 or later, or a current Chrome or Edge.
 - `src/engine.ts` MediaPipe Mask Tracker (EdgeTAM)
 - `src/gpu.ts` GPU device, with a fix for shaders Safari refuses
 - `src/censor.ts` mask rules and drawing
+- `src/project.ts` tracked frames, brush strokes, undo
 - `src/video.ts` frame reading
+- `src/export.ts` MP4 writing
+- `src/zoom.ts` two-finger zoom
 - `src/models.ts` model download, SHA-256 check and cache
 - `src/selftest.ts` accuracy and speed check
 - `src/trail.ts` crash notes

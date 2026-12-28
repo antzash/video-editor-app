@@ -1,35 +1,52 @@
-import { drawCensored, drawTint, type FrameMasks, type Look } from './censor';
+import { drawCensored, drawTint, type FrameMasks, type Look, MASK } from './censor';
 import { Engine, type Tap, type Who } from './engine';
+import { exportVideo } from './export';
 import { MODES, isDownloaded, isMode, loadModel, type Mode } from './models';
+import { Project } from './project';
 import { clearResults, describe, saveResult, savedResults, selfTest } from './selftest';
 import { lastCrash, stage } from './trail';
-import { openClip, type Clip } from './video';
+import { MAX_FPS, openClip, type Clip } from './video';
+import { Zoom } from './zoom';
+
+const VERSION = '0.5';
+const MAX_TAPS = 8;
+/** Mosaic blocks along the longer side, from fine to coarse. */
+const BLOCKS = [40, 32, 24, 18, 13, 9];
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const picked = (name: string) => document.querySelector<HTMLInputElement>(`input[name=${name}]:checked`)!.value;
 const view = $<HTMLCanvasElement>('view');
 const ctx = view.getContext('2d')!;
-const seek = $<HTMLInputElement>('seek');
+const from = $<HTMLInputElement>('from');
+const to = $<HTMLInputElement>('to');
 const scrub = $<HTMLInputElement>('scrub');
 
-const VERSION = '0.4';
-type Panel = 'model' | 'pick' | 'mark' | 'run' | 'result' | 'test' | 'error';
-interface Shot { jpeg: Blob; masks: FrameMasks; time: number }
+type Panel = 'model' | 'pick' | 'mark' | 'run' | 'result' | 'brush' | 'done' | 'test' | 'error';
+let panel: Panel = 'model';
 
 let engine: Engine | null = null;
 let clip: Clip | null = null;
+let project = new Project();
 let taps: Tap[] = [];
-let shots: Shot[] = [];
 let report = '';
 let loadMs = 0;
+/** Milliseconds a frame takes on this phone; replaced by the real figure after the first tracking. */
+let pace = 80;
+/** The frame index from which people are being tapped again, or null when tapping for the first time. */
+let retapAt: number | null = null;
 
 /** The frame being marked. */
 const still = document.createElement('canvas');
 let stillTime = 0;
 let stillMasks: FrameMasks = { a: null, b: null };
 
-function show(panel: Panel): void {
-  for (const p of ['model', 'pick', 'mark', 'run', 'result', 'test', 'error']) $(`p-${p}`).hidden = p !== panel;
-  $('stage').hidden = !['mark', 'run', 'result'].includes(panel);
+function show(next: Panel): void {
+  panel = next;
+  for (const p of ['model', 'pick', 'mark', 'run', 'result', 'brush', 'done', 'test', 'error']) $(`p-${p}`).hidden = p !== next;
+  $('stage').hidden = !['mark', 'run', 'result', 'brush'].includes(next);
+  $('nav').hidden = next !== 'result' && next !== 'brush';
+  $('stage').classList.toggle('touch', next === 'mark' || next === 'brush');
+  if (next !== 'brush' && next !== 'mark') zoom.reset();
 }
 const status = (text: string) => ($('status').textContent = text);
 function busy(text: string | null): void {
@@ -41,17 +58,19 @@ function fail(error: unknown, title = 'Something went wrong'): void {
   const e = error instanceof Error ? error : new Error(String(error));
   $('errTitle').textContent = title;
   $('errText').textContent = e.message;
-  report = `${title}\n${e.stack ?? e.message}\n${navigator.userAgent}`;
+  report = `Censor ${VERSION}: ${title}\n${e.stack ?? e.message}\n${navigator.userAgent}`;
   busy(null);
   stage(null);
   status('Stopped');
+  $('errBack').hidden = !project.shots.length;
   show('error');
 }
 const median = (v: number[]) => [...v].sort((p, q) => p - q)[v.length >> 1] ?? 0;
 const ms = (v: number) => `${Math.round(v)} ms`;
-const span = (s: number) => (s < 90 ? `${Math.round(s)} s` : `${(s / 60).toFixed(1)} min`);
+const span = (s: number) => (s < 90 ? `${Math.max(1, Math.round(s))} s` : `${(s / 60).toFixed(1)} min`);
+const clock = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
 
-/** One job at a time: the model's graphs cannot overlap. */
+/** One job at a time: the tracker follows one sequence of frames. */
 let queue: Promise<unknown> = Promise.resolve();
 function exclusive<T>(job: () => Promise<T>): Promise<T> {
   const run = queue.then(job);
@@ -59,21 +78,28 @@ function exclusive<T>(job: () => Promise<T>): Promise<T> {
   return run;
 }
 
+async function awake<T>(job: () => Promise<T>): Promise<T> {
+  let lock: WakeLockSentinel | undefined;
+  try {
+    lock = await navigator.wakeLock?.request('screen');
+  } catch {
+    /* Not essential. */
+  }
+  try {
+    return await job();
+  } finally {
+    void lock?.release();
+    stage(null);
+  }
+}
+
 // ---- Model ------------------------------------------------------------------------------------------------------
 
 const params = new URLSearchParams(location.search);
-const MODE_KEY = 'censor-mode';
-let mode: Mode = 'gpu512';
-try {
-  const saved = localStorage.getItem(MODE_KEY);
-  if (isMode(saved)) mode = saved;
-} catch {
-  /* Private browsing. */
-}
+const asked = params.get('mode');
+const mode: Mode = isMode(asked) ? asked : 'gpu512';
 
 async function prepare(): Promise<void> {
-  engine?.close();
-  engine = null;
   show('model');
   $('crash').hidden = $('download').hidden = true;
   const bar = $<HTMLProgressElement>('bar');
@@ -93,7 +119,6 @@ async function prepare(): Promise<void> {
   loadMs = performance.now() - start;
   stage(null);
   status('Ready');
-  $<HTMLSelectElement>('mode').value = mode;
   show('pick');
 }
 
@@ -101,8 +126,11 @@ async function prepare(): Promise<void> {
 
 async function choose(file: File): Promise<void> {
   status('Opening the video');
+  releaseResult();
   clip?.close();
   clip = null;
+  project = new Project();
+  retapAt = null;
   try {
     clip = await openClip(file);
   } catch (e) {
@@ -110,28 +138,39 @@ async function choose(file: File): Promise<void> {
   }
   view.width = still.width = clip.width;
   view.height = still.height = clip.height;
-  seek.max = String(Math.max(0, clip.duration - 0.1));
-  seek.value = '0';
+  from.max = to.max = String(clip.duration);
+  from.value = '0';
+  to.value = String(clip.duration);
+  zoom.reset();
+  openMark();
+  await goTo(clip.start);
+}
+
+function openMark(): void {
+  const again = retapAt !== null;
+  $('range').hidden = again;
+  $('track').textContent = again ? 'Track again from here' : 'Track';
+  $('back').textContent = again ? 'Cancel' : 'Choose another video';
+  document.querySelector<HTMLInputElement>('input[name=who][value=a]')!.checked = true;
   taps = [];
-  shots = [];
+  stillMasks = { a: null, b: null };
+  status(again ? `From ${clock(project.shots[retapAt!].time - clip!.start)}` : 'Tap the people');
   show('mark');
-  status('Ready');
-  await goTo(0);
 }
 
 let markVersion = 0;
 let seekTarget: number | null = null;
 let seeking = false;
-async function goTo(seconds: number): Promise<void> {
-  $('seekOut').textContent = `${seconds.toFixed(1)} s`;
-  seekTarget = seconds;
+/** Shows the frame at this time in the file, dropping requests that a newer one replaced. */
+async function goTo(time: number): Promise<void> {
+  seekTarget = time;
   if (seeking) return;
   seeking = true;
   try {
     while (seekTarget !== null && clip) {
       const t: number = seekTarget;
       seekTarget = null;
-      const f = await clip.frameAt(clip.start + t);
+      const f = await clip.frameAt(t);
       if (!f) continue;
       still.getContext('2d')!.drawImage(f.canvas, 0, 0);
       stillTime = f.time;
@@ -147,10 +186,16 @@ async function goTo(seconds: number): Promise<void> {
   }
 }
 
+function framesToTrack(): number {
+  if (!clip) return 0;
+  const seconds = Number(to.value) - Number(from.value);
+  return Math.max(1, Math.round(seconds * Math.min(MAX_FPS, clip.fps || MAX_FPS)));
+}
+
 function drawMark(): void {
   ctx.drawImage(still, 0, 0);
   drawTint(ctx, stillMasks);
-  const r = Math.max(view.width, view.height) / 90;
+  const r = Math.max(view.width, view.height) / 110;
   for (const t of taps) {
     ctx.beginPath();
     ctx.arc(t.x * view.width, t.y * view.height, r, 0, 7);
@@ -160,14 +205,20 @@ function drawMark(): void {
     ctx.strokeStyle = '#fff';
     ctx.stroke();
   }
-  const has = (w: Who) => taps.some((t) => t.who === w);
-  $<HTMLButtonElement>('track').disabled = !has('a');
+  $('fromOut').textContent = clock(Number(from.value));
+  $('toOut').textContent = clock(Number(to.value));
+  $<HTMLButtonElement>('track').disabled = !tapped('a');
   $<HTMLButtonElement>('undo').disabled = $<HTMLButtonElement>('clear').disabled = !taps.length;
-  $('hint').textContent = !has('a')
-    ? 'Tap Person A in the picture. Add taps until the colour covers all of them.'
-    : !has('b')
-      ? 'Now switch to Person B and tap them, so the tracker can tell the two apart.'
-      : 'If a colour spills onto the wrong person, pick the right person and tap that spot.';
+  $('hint').textContent =
+    taps.length >= MAX_TAPS
+      ? 'That is all 8 taps. Undo one to move it. Small misses can be fixed by brush later.'
+      : !tapped('a')
+        ? 'Tap Person A: face, top, legs and each hand. Use two fingers to zoom in.'
+        : !tapped('b')
+          ? 'Tap any part of A that is not coloured yet, then switch to Person B and tap them.'
+          : 'Tap A’s hands if they are not coloured. If a colour spills, pick the right person and tap that spot.';
+  const count = retapAt === null ? framesToTrack() : project.shots.length - retapAt;
+  $('estimate').textContent = `${count} frames, roughly ${span((count * pace) / 1000)}`;
 }
 
 const tapped = (who: Who) => taps.some((t) => t.who === who);
@@ -187,7 +238,7 @@ function refreshMarks(): void {
       }
       if (version !== markVersion) return;
       stillMasks = masks;
-      drawMark();
+      if (panel === 'mark') drawMark();
     } catch (e) {
       fail(e, 'The tracker stopped');
     } finally {
@@ -201,81 +252,92 @@ function refreshMarks(): void {
 
 let stopRequested = false;
 
-async function run(): Promise<void> {
-  if (!clip || !engine) return;
-  const theClip = clip;
-  const model = engine;
-  const seconds = Number($<HTMLSelectElement>('length').value);
-  const expected = Math.max(1, Math.round(Math.min(seconds, theClip.start + theClip.duration - stillTime) * Math.min(30, theClip.fps || 30)));
-  const bar = $<HTMLProgressElement>('runBar');
+function openRun(text: string, button: string): void {
   stopRequested = false;
-  shots = [];
-  bar.value = 0;
-  $('runText').textContent = 'Starting';
+  $<HTMLProgressElement>('runBar').value = 0;
+  $('runText').textContent = text;
+  $('stop').textContent = button;
   show('run');
-  status('Tracking');
-
-  let lock: WakeLockSentinel | undefined;
-  try {
-    lock = await navigator.wakeLock?.request('screen');
-  } catch {
-    /* Not essential. */
-  }
-
-  const total: number[] = [];
-  const parts: { read: number; track: number }[] = [];
-  const people = (['a', 'b'] as const).filter(tapped);
-  const look: Look = { style: 'solid', margin: 2, outlines: true };
-  try {
-    model.start(taps);
-    let mark = performance.now();
-    for await (const frame of theClip.frames(stillTime, seconds)) {
-      const read = performance.now() - mark;
-      stage(`tracking, frame ${shots.length + 1} of ${theClip.sourceSize} ${theClip.codec}`);
-      const masks = await model.next(frame.canvas);
-      parts.push({ read, track: model.took });
-      total.push(performance.now() - mark);
-
-      // Not counted: keeping the frame and drawing the live preview.
-      still.getContext('2d')!.drawImage(frame.canvas, 0, 0);
-      const jpeg = await new Promise<Blob>((ok, no) =>
-        still.toBlob((b) => (b ? ok(b) : no(new Error('Could not keep a frame'))), 'image/jpeg', 0.88),
-      );
-      shots.push({ jpeg, masks, time: frame.time });
-      drawCensored(ctx, still, masks, look);
-      bar.value = shots.length / expected;
-      const left = Math.max(0, expected - shots.length) * median(total.slice(-15));
-      $('runText').textContent = `Frame ${shots.length} of about ${expected}, ${span(left / 1000)} left`;
-      if (stopRequested) break;
-      await new Promise((r) => setTimeout(r));
-      mark = performance.now();
-    }
-  } finally {
-    stage(null);
-    void lock?.release();
-  }
-  if (!shots.length) throw new Error('No frames could be read from this part of the video.');
-  finish(total, parts, people.length, theClip);
+}
+function progress(done: number, total: number, perFrame: number): void {
+  $<HTMLProgressElement>('runBar').value = done / total;
+  $('runText').textContent = `Frame ${done} of ${done > total ? done : total}, ${span((Math.max(0, total - done) * perFrame) / 1000)} left`;
 }
 
-function finish(total: number[], parts: { read: number; track: number }[], people: number, c: Clip): void {
-  // The first frames set up GPU programs, so they are left out of the averages.
-  const skip = total.length > 12 ? 8 : 0;
-  const steady = total.slice(skip);
-  const mid = median(steady);
-  const third = Math.max(1, Math.floor(steady.length / 3));
-  const early = median(steady.slice(0, third));
-  const late = median(steady.slice(-third));
-  const part = (k: 'read' | 'track') => median(parts.slice(skip).map((p) => p[k]));
-  const lost = shots.map((s, i) => (s.masks.a ? -1 : i)).filter((i) => i >= 0);
+async function track(): Promise<void> {
+  if (!clip || !engine) return;
+  const c = clip;
+  const model = engine;
+  const first = retapAt ?? 0;
+  const old = project.shots;
+  const expected = retapAt === null ? framesToTrack() : old.length - first;
+  const people = Number(tapped('a')) + Number(tapped('b'));
+  openRun('Starting', 'Stop here');
+  status('Tracking');
+  if (retapAt === null) project = new Project();
+  else project.forgetUndo();
+  const target = project;
+
+  const total: number[] = [];
+  const read: number[] = [];
+  const follow: number[] = [];
+  let index = first;
+  let drawn = 0;
+  await awake(async () => {
+    model.start(taps);
+    let mark = performance.now();
+    const step = async (picture: HTMLCanvasElement | OffscreenCanvas, time: number) => {
+      read.push(performance.now() - mark);
+      if (index % 10 === 0) stage(`tracking, frame ${index + 1} of ${c.sourceWidth}x${c.sourceHeight} ${c.codec}`);
+      const masks = await model.next(picture);
+      follow.push(model.took);
+      target.add(index++, time, masks);
+      total.push(performance.now() - mark);
+      // The preview is only refreshed now and then: drawing it costs time too.
+      if (performance.now() - drawn > 400) {
+        drawCensored(ctx, picture, masks, { ...look(), outlines: true });
+        progress(index - first, expected, median(total.slice(-15)) * 1.1);
+        drawn = performance.now();
+        await new Promise((r) => setTimeout(r));
+      }
+      mark = performance.now();
+    };
+    if (retapAt === null) {
+      for await (const f of c.frames(stillTime, c.start + Number(to.value) + 0.001)) {
+        await step(f.canvas, f.time);
+        if (stopRequested) break;
+      }
+    } else {
+      const times = old.slice(first).map((s) => s.time);
+      let i = 0;
+      for await (const picture of c.at(times)) {
+        const time = times[i++];
+        if (picture) await step(picture, time);
+        else index++;
+        if (stopRequested) break;
+      }
+    }
+  });
+  if (!project.shots.length) throw new Error('No frames could be read from this part of the video.');
+  pace = median(total.slice(3)) * 1.1 || pace;
+  describeSpeed(total, read, follow, people, c);
+  scrub.max = String(project.shots.length - 1);
+  scrub.value = String(first);
+  retapAt = null;
+  openResult();
+}
+
+function describeSpeed(total: number[], read: number[], follow: number[], people: number, c: Clip): void {
+  const skip = total.length > 12 ? 5 : 0;
+  const mid = median(total.slice(skip));
+  const third = Math.max(1, Math.floor((total.length - skip) / 3));
   const rows: [string, string][] = [
     ['Each frame', ms(mid)],
-    ['Frames per second', (1000 / mid).toFixed(1)],
-    ['A 1-minute video at 30 fps would take', span((1800 * mid) / 1000)],
+    ['A 1-minute video at 30 fps', span((1800 * mid) / 1000)],
     ['People tracked', String(people)],
-    ['Reading the video', ms(part('read'))],
-    ['Following the people', ms(part('track'))],
-    ['Start of clip, end of clip', `${ms(early)}, ${ms(late)}`],
+    ['Reading the video', ms(median(read.slice(skip)))],
+    ['Following the people', ms(median(follow.slice(skip)))],
+    ['Start of clip, end of clip', `${ms(median(total.slice(skip, skip + third)))}, ${ms(median(total.slice(-third)))}`],
   ];
   $('stats').replaceChildren(
     ...rows.flatMap(([k, v]) => {
@@ -286,45 +348,64 @@ function finish(total: number[], parts: { read: number; track: number }[], peopl
       return [dt, dd];
     }),
   );
+  const g = engine!.gpuLog;
   report = [
-    `Censor tracking test ${VERSION}, ${mode}`,
+    `Censor ${VERSION}, ${mode}`,
     ...rows.map(([k, v]) => `${k}: ${v}`),
-    `Frames: ${shots.length}, A not found in: ${lost.length}`,
-    `First frame: ${ms(total[0])}, slowest after that: ${ms(Math.max(...total.slice(1), 0))}`,
-    `Model start: ${ms(loadMs)}, mask: ${engine!.maskSize}`,
-    `Video: ${c.sourceSize} ${c.codec} ${c.fps.toFixed(1)} fps, used at ${c.width}x${c.height}`,
+    `Frames: ${total.length}, A not found in: ${project.shots.filter((s) => !s.a).length}`,
+    `Model start: ${ms(loadMs)}, GPU errors: ${g ? [g.errorCount, ...g.errors].join(' | ') : 'none, no GPU'}`,
+    `Video: ${c.sourceWidth}x${c.sourceHeight} ${c.codec} ${c.fps.toFixed(1)} fps`,
     navigator.userAgent,
   ].join('\n');
-  $('lost').hidden = !lost.length;
-  $('lost').textContent = `Person A was not found in ${lost.length} of ${shots.length} frames, so nothing is hidden there. They are yellow in the bar above.`;
-  scrub.max = String(shots.length - 1);
-  scrub.value = '0';
-  drawStrip();
+}
+
+// ---- Reviewing --------------------------------------------------------------------------------------------------
+
+function openResult(): void {
   show('result');
-  status('Done');
+  status('Check, then export');
+  refreshLost();
   void drawShot();
 }
 
-// ---- Result -----------------------------------------------------------------------------------------------------
-
-function drawStrip(): void {
+/** Yellow: nothing hidden. Dim yellow: a short gap covered from its neighbours. */
+function refreshLost(): void {
   const strip = $<HTMLCanvasElement>('strip');
-  strip.width = shots.length;
+  const n = project.shots.length;
+  strip.width = n;
   const s = strip.getContext('2d')!;
-  shots.forEach((shot, i) => {
-    s.fillStyle = shot.masks.a ? '#4a4a52' : '#ffc857';
+  let open = 0;
+  let covered = 0;
+  for (let i = 0; i < n; i++) {
+    const lost = project.isLost(i);
+    const ok = project.isCovered(i);
+    if (!ok) open++;
+    else if (lost) covered++;
+    s.fillStyle = !ok ? '#ffc857' : lost ? '#8a7440' : project.shots[i].paint ? '#ff6b4a' : '#4a4a52';
     s.fillRect(i, 0, 1, 10);
-  });
+  }
+  $('lostBox').hidden = !open && !covered;
+  $('lostNext').hidden = !open;
+  $('lost').textContent = [
+    open && `Nothing is hidden in ${open} of ${n} frames, yellow in the bar, because Person A was not found. That is fine if A is out of the picture.`,
+    covered && `${covered} more ${covered === 1 ? 'frame is' : 'frames are'} covered using the frames around ${covered === 1 ? 'it' : 'them'}.`,
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 function look(): Look {
   return {
-    style: document.querySelector<HTMLInputElement>('input[name=style]:checked')!.value as Look['style'],
+    style: picked('style') as Look['style'],
     margin: Number($<HTMLInputElement>('margin').value),
-    outlines: $<HTMLInputElement>('outlines').checked,
+    blocks: BLOCKS[Number($<HTMLInputElement>('blocks').value)],
+    outlines: panel === 'brush' || $<HTMLInputElement>('outlines').checked,
   };
 }
 
+/** The picture now on screen, kept so that a brush stroke or a new look needs no new read. */
+const current = document.createElement('canvas');
+let currentIndex = -1;
 let drawing = false;
 let redraw = false;
 async function drawShot(): Promise<void> {
@@ -333,15 +414,27 @@ async function drawShot(): Promise<void> {
     return;
   }
   drawing = true;
-  do {
-    redraw = false;
-    const shot = shots[Number(scrub.value)];
-    if (!shot) break;
-    const img = await createImageBitmap(shot.jpeg);
-    drawCensored(ctx, img, shot.masks, look());
-    img.close();
-  } while (redraw);
-  drawing = false;
+  try {
+    do {
+      redraw = false;
+      const i = Number(scrub.value);
+      const shot = project.shots[i];
+      if (!shot || !clip) break;
+      if (currentIndex !== i) {
+        const f = await clip.frameAt(shot.time);
+        if (!f) break;
+        current.width = clip.width;
+        current.height = clip.height;
+        current.getContext('2d')!.drawImage(f.canvas, 0, 0);
+        currentIndex = i;
+      }
+      if (panel === 'result' || panel === 'brush') drawCensored(ctx, current, withStroke(project.masks(i)), look());
+    } while (redraw);
+  } catch (e) {
+    fail(e, 'This frame could not be read');
+  } finally {
+    drawing = false;
+  }
 }
 
 let playing = false;
@@ -350,29 +443,169 @@ async function play(): Promise<void> {
     playing = false;
     return;
   }
+  if (!clip) return;
   playing = true;
   $('play').textContent = 'Pause';
+  const { shots } = project;
   if (Number(scrub.value) >= shots.length - 1) scrub.value = '0';
-  const from = Number(scrub.value);
-  const zero = performance.now() - (shots[from].time - shots[0].time) * 1000;
-  while (playing && Number(scrub.value) < shots.length - 1) {
-    const t = shots[0].time + (performance.now() - zero) / 1000;
-    let i = Number(scrub.value);
-    while (i < shots.length - 1 && shots[i + 1].time <= t) i++;
-    if (i !== Number(scrub.value)) {
-      scrub.value = String(i);
-      await drawShot();
+  const first = Number(scrub.value);
+  const zero = performance.now();
+  let i = first;
+  try {
+    for await (const picture of clip.at(shots.slice(first).map((s) => s.time))) {
+      if (!playing) break;
+      const due = zero + (shots[i].time - shots[first].time) * 1000;
+      const late = performance.now() - due;
+      // Late frames are skipped, but never more than a few in a row.
+      if (picture && (late < 60 || i % 4 === 0)) {
+        if (late < 0) await new Promise((r) => setTimeout(r, -late));
+        if (!playing) break;
+        drawCensored(ctx, picture, project.masks(i), look());
+        scrub.value = String(i);
+        await new Promise(requestAnimationFrame);
+      }
+      i++;
     }
-    await new Promise(requestAnimationFrame);
+  } catch (e) {
+    fail(e, 'Playback stopped');
   }
   playing = false;
+  currentIndex = -1;
   $('play').textContent = 'Play';
+  if (panel === 'result' || panel === 'brush') void drawShot();
 }
 
-function nudge(by: number): void {
+function jump(index: number): void {
   playing = false;
-  scrub.value = String(Number(scrub.value) + by);
+  scrub.value = String(Math.max(0, Math.min(project.shots.length - 1, index)));
   void drawShot();
+}
+
+// ---- Brush ------------------------------------------------------------------------------------------------------
+
+let stroke: Uint8Array | null = null;
+let lastPoint: [number, number] | null = null;
+
+function withStroke(m: FrameMasks): FrameMasks {
+  if (!stroke) return m;
+  const paint = m.paint ?? new Int8Array(MASK * MASK);
+  for (let i = 0; i < stroke.length; i++) if (stroke[i]) paint[i] = stroke[i];
+  return { ...m, paint };
+}
+
+function dab(x: number, y: number): void {
+  if (!stroke) return;
+  const value = Number(picked('brush'));
+  const radius = Number($<HTMLInputElement>('size').value) / 200; // of the longer side
+  const long = Math.max(view.width, view.height);
+  const rx = Math.max(0.6, (radius * long * MASK) / view.width);
+  const ry = Math.max(0.6, (radius * long * MASK) / view.height);
+  const [px, py] = lastPoint ?? [x, y];
+  const steps = Math.max(1, Math.ceil(Math.hypot(((x - px) * MASK) / rx, ((y - py) * MASK) / ry) * 2));
+  for (let s = 1; s <= steps; s++) {
+    const cx = (px + ((x - px) * s) / steps) * MASK - 0.5;
+    const cy = (py + ((y - py) * s) / steps) * MASK - 0.5;
+    for (let j = Math.max(0, Math.ceil(cy - ry)); j <= Math.min(MASK - 1, cy + ry); j++)
+      for (let i = Math.max(0, Math.ceil(cx - rx)); i <= Math.min(MASK - 1, cx + rx); i++)
+        if (((i - cx) / rx) ** 2 + ((j - cy) / ry) ** 2 <= 1) stroke[j * MASK + i] = value;
+  }
+  lastPoint = [x, y];
+  void drawShot();
+}
+
+let press: [number, number] | null = null;
+const zoom = new Zoom(view, $('stage'), {
+  active: () => panel === 'mark' || panel === 'brush',
+  down(x, y) {
+    if (panel === 'mark') press = [x, y];
+    else {
+      playing = false;
+      stroke = new Uint8Array(MASK * MASK);
+      lastPoint = null;
+      dab(x, y);
+    }
+  },
+  move(x, y) {
+    if (panel === 'brush') dab(x, y);
+  },
+  up() {
+    if (panel === 'mark') {
+      if (!press || seeking || taps.length >= MAX_TAPS) return;
+      taps.push({ who: picked('who') as Who, x: press[0], y: press[1] });
+      press = null;
+      refreshMarks();
+    } else if (stroke) {
+      project.paint(Number(scrub.value), Number($<HTMLSelectElement>('span').value), stroke);
+      stroke = null;
+      $<HTMLButtonElement>('brushUndo').disabled = false;
+      refreshLost();
+      void drawShot();
+    }
+  },
+  cancel() {
+    press = null;
+    stroke = null;
+    if (panel === 'brush') void drawShot();
+  },
+});
+
+// ---- Export -----------------------------------------------------------------------------------------------------
+
+let resultFile: File | null = null;
+let resultUrl = '';
+function releaseResult(): void {
+  $<HTMLVideoElement>('result').removeAttribute('src');
+  if (resultUrl) URL.revokeObjectURL(resultUrl);
+  resultUrl = '';
+  resultFile = null;
+}
+
+async function runExport(): Promise<void> {
+  if (!clip) return;
+  const c = clip;
+  const settings = look();
+  playing = false;
+  releaseResult();
+  openRun('Starting', 'Cancel export');
+  status('Exporting');
+  const start = performance.now();
+  let shown = 0;
+  const blob = await awake(() =>
+    exportVideo(c, project, {
+      look: settings,
+      sound: picked('sound') === 'on',
+      stopped: () => stopRequested,
+      onProgress(done, total) {
+        if (done % 10 === 1) stage(`exporting, frame ${done} of ${total}`);
+        if (performance.now() - shown < 250) return;
+        shown = performance.now();
+        progress(done, total, (shown - start) / done);
+      },
+    }),
+  );
+  if (!blob) return openResult();
+  resultFile = new File([blob], 'censored.mp4', { type: 'video/mp4' });
+  resultUrl = URL.createObjectURL(blob);
+  $<HTMLVideoElement>('result').src = resultUrl;
+  $('doneText').textContent = `${(blob.size / 1e6).toFixed(1)} MB, made in ${span((performance.now() - start) / 1000)}. Watch it once before you share it. Location and other details from the original file are not in it.`;
+  status('Done');
+  show('done');
+}
+
+async function save(): Promise<void> {
+  if (!resultFile) return;
+  if (navigator.canShare?.({ files: [resultFile] })) {
+    try {
+      await navigator.share({ files: [resultFile] });
+      return;
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') return;
+    }
+  }
+  const a = document.createElement('a');
+  a.href = resultUrl;
+  a.download = resultFile.name;
+  a.click();
 }
 
 async function copy(button: HTMLElement): Promise<void> {
@@ -388,72 +621,99 @@ async function copy(button: HTMLElement): Promise<void> {
 
 // ---- Wiring -----------------------------------------------------------------------------------------------------
 
-view.addEventListener('click', (e) => {
-  if ($('p-mark').hidden || seeking) return;
-  const box = view.getBoundingClientRect();
-  const who = document.querySelector<HTMLInputElement>('input[name=who]:checked')!.value as Who;
-  taps.push({ who, x: (e.clientX - box.left) / box.width, y: (e.clientY - box.top) / box.height });
-  refreshMarks();
+const on = (id: string, type: string, f: (e: Event) => void) => $(id).addEventListener(type, f);
+on('from', 'input', () => {
+  if (Number(to.value) < Number(from.value) + 0.2) to.value = String(Number(from.value) + 0.2);
+  if (Number(to.value) < Number(from.value) + 0.2) from.value = String(Math.max(0, Number(to.value) - 0.2));
+  $('fromOut').textContent = clock(Number(from.value));
+  void goTo(clip!.start + Number(from.value));
 });
-seek.addEventListener('input', () => void goTo(Number(seek.value)));
-$('undo').addEventListener('click', () => { taps.pop(); refreshMarks(); });
-$('clear').addEventListener('click', () => { taps = []; refreshMarks(); });
-$('track').addEventListener('click', () => {
+on('to', 'input', () => {
+  if (Number(to.value) < Number(from.value) + 0.2) to.value = String(Number(from.value) + 0.2);
+  drawMark();
+});
+on('undo', 'click', () => { taps.pop(); refreshMarks(); });
+on('clear', 'click', () => { taps = []; refreshMarks(); });
+on('track', 'click', () => {
   markVersion++; // drop outline jobs still waiting
-  exclusive(run).catch((e) => fail(e, 'Tracking stopped'));
+  exclusive(track).catch((e) => fail(e, 'Tracking stopped'));
 });
-$('stop').addEventListener('click', () => (stopRequested = true));
-$('play').addEventListener('click', () => void play());
-$('prev').addEventListener('click', () => nudge(-1));
-$('next').addEventListener('click', () => nudge(1));
-scrub.addEventListener('input', () => { playing = false; void drawShot(); });
-for (const el of document.querySelectorAll('input[name=style], #outlines')) el.addEventListener('change', () => void drawShot());
-$('margin').addEventListener('input', () => {
+on('back', 'click', () => {
+  markVersion++;
+  if (retapAt === null) return show('pick');
+  retapAt = null;
+  openResult();
+});
+on('stop', 'click', () => (stopRequested = true));
+on('play', 'click', () => void play());
+on('prev', 'click', () => jump(Number(scrub.value) - 1));
+on('next', 'click', () => jump(Number(scrub.value) + 1));
+on('scrub', 'input', () => jump(Number(scrub.value)));
+on('lostNext', 'click', () => {
+  const n = project.shots.length;
+  for (let k = 1; k <= n; k++) {
+    const i = (Number(scrub.value) + k) % n;
+    if (!project.isCovered(i)) return jump(i);
+  }
+});
+on('brush', 'click', () => {
+  playing = false;
+  $<HTMLButtonElement>('brushUndo').disabled = !project.canUndo;
+  status('Fix by brush');
+  show('brush');
+  void drawShot();
+});
+on('brushUndo', 'click', () => {
+  const i = project.undo();
+  $<HTMLButtonElement>('brushUndo').disabled = !project.canUndo;
+  refreshLost();
+  if (i !== null) jump(i);
+});
+on('brushDone', 'click', openResult);
+on('retap', 'click', () => {
+  playing = false;
+  retapAt = Number(scrub.value);
+  openMark();
+  void goTo(project.shots[retapAt].time);
+});
+for (const el of document.querySelectorAll('input[name=style], #outlines'))
+  el.addEventListener('change', () => {
+    $('blockBox').hidden = picked('style') !== 'mosaic';
+    void drawShot();
+  });
+on('blocks', 'input', () => void drawShot());
+on('margin', 'input', () => {
   $('marginOut').textContent = $<HTMLInputElement>('margin').value;
   void drawShot();
 });
-$('copy').addEventListener('click', (e) => void copy(e.currentTarget as HTMLElement));
-$('errCopy').addEventListener('click', (e) => void copy(e.currentTarget as HTMLElement));
-$('reload').addEventListener('click', () => location.reload());
-$('again').addEventListener('click', async () => {
-  playing = false;
-  const keep = taps;
-  show('mark');
-  status('Ready');
-  await goTo(stillTime - clip!.start + 0.0005);
-  taps = keep;
-  refreshMarks();
+on('export', 'click', () => {
+  runExport().catch((e) => fail(e, 'The export stopped'));
 });
-const other = () => {
+on('save', 'click', () => void save());
+on('doneBack', 'click', () => {
+  $<HTMLVideoElement>('result').pause();
+  openResult();
+});
+on('copy', 'click', (e) => void copy(e.currentTarget as HTMLElement));
+on('errCopy', 'click', (e) => void copy(e.currentTarget as HTMLElement));
+on('errBack', 'click', openResult);
+on('reload', 'click', () => location.reload());
+on('other', 'click', () => {
   playing = false;
   show('pick');
-};
-$('other').addEventListener('click', other);
-$('other2').addEventListener('click', other);
-$('file').addEventListener('change', (e) => {
+});
+on('file', 'change', (e) => {
   const input = e.currentTarget as HTMLInputElement;
   const file = input.files?.[0];
   input.value = '';
   if (file) void choose(file);
 });
 
-$('mode').addEventListener('change', (e) => {
-  const value = (e.currentTarget as HTMLSelectElement).value;
-  if (!isMode(value)) return;
-  mode = value;
-  try {
-    localStorage.setItem(MODE_KEY, mode);
-  } catch {
-    /* Private browsing. */
-  }
-  exclusive(prepare).catch((err) => fail(err, 'The model did not start'));
-});
-
 // ---- Self-test --------------------------------------------------------------------------------------------------
 
 function showResults(now = ''): void {
   const done = describe(savedResults());
-  $('testText').textContent = [done, now].filter(Boolean).join('\n\n') || 'Tries four ways of running the tracker on this phone.';
+  $('testText').textContent = [done, now].filter(Boolean).join('\n\n') || 'Tries three ways of running the tracker on this phone.';
   report = `Censor self-test ${VERSION}\n${done}\n${navigator.userAgent}`;
   $<HTMLButtonElement>('testCopy').disabled = !done;
 }

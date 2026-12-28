@@ -10,15 +10,8 @@ const S512 = {
   bytes: 36_718_439,
   sha256: '7db57811cc546e85f6437bf84f99b32ed9d01da563e202fd9148124246aa8c5e',
 };
-const S1024 = {
-  file: 'edgetam_S1024_m2_fp16.task',
-  bytes: 45_524_584,
-  sha256: '796b63ffc499f8efa3d00dba26da165102d50a385083794e9f627f7f5c522fe9',
-};
-
 export const MODES = {
   gpu512: { label: 'Standard', delegate: 'GPU', model: S512 },
-  gpu1024: { label: 'Fine', delegate: 'GPU', model: S1024 },
   gpu512full: { label: 'Standard, full precision', delegate: 'GPU', model: S512 },
   cpu512: { label: 'Processor only', delegate: 'CPU', model: S512 },
 } as const;
@@ -31,7 +24,9 @@ async function openCache(): Promise<Cache | null> {
   try {
     // Left behind by versions before 0.3.
     for (const key of await caches.keys()) if (key !== CACHE && key.startsWith('edgetam-')) await caches.delete(key);
-    return await caches.open(CACHE);
+    const cache = await caches.open(CACHE);
+    void cache.delete(new URL('edgetam_S1024_m2_fp16.task', new URL(BASE, location.href)).href); // no longer used
+    return cache;
   } catch {
     return null; // Private browsing can refuse storage; the model is then downloaded each visit.
   }

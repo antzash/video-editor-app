@@ -7,8 +7,16 @@ export interface FrameMasks {
   /** Above 0 inside the person, up to 127; below 0 outside, down to -127. Null when not found. */
   a: Int8Array | null;
   b: Int8Array | null;
+  /** Brush strokes: 1 hides, 2 shows. They win over everything else. */
+  paint?: Int8Array | null;
 }
-export interface Look { style: 'mosaic' | 'solid'; margin: number; outlines: boolean }
+export interface Look {
+  style: 'mosaic' | 'solid';
+  margin: number;
+  /** Mosaic blocks along the longer side; fewer hides more. */
+  blocks: number;
+  outlines: boolean;
+}
 
 export const COLORS = { a: [255, 107, 74], b: [82, 196, 255] } as const;
 
@@ -33,6 +41,14 @@ function grow(src: Int8Array, r: number): Int8Array {
  * tracker is sure it is looking at B and equally sure it is not looking at A.
  */
 export function hideMask(m: FrameMasks, margin: number): Int8Array | null {
+  const auto = trackedMask(m, margin);
+  if (!m.paint) return auto;
+  const out = auto?.slice() ?? new Int8Array(MASK * MASK).fill(-127);
+  for (let i = 0; i < out.length; i++) if (m.paint[i]) out[i] = m.paint[i] === 1 ? 127 : -127;
+  return out;
+}
+
+function trackedMask(m: FrameMasks, margin: number): Int8Array | null {
   if (!m.a) return null;
   const grown = grow(m.a, margin);
   if (!m.b || margin === 0) return grown;
@@ -96,7 +112,7 @@ export function drawCensored(ctx: CanvasRenderingContext2D, frame: CanvasImageSo
     if (look.style === 'solid') {
       ctx.drawImage(cut, 0, 0);
     } else {
-      const block = Math.max(w, h) / 32;
+      const block = Math.max(w, h) / look.blocks;
       small.width = Math.max(1, Math.round(w / block));
       small.height = Math.max(1, Math.round(h / block));
       const s = small.getContext('2d')!;
