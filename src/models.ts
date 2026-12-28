@@ -19,6 +19,7 @@ const S1024 = {
 export const MODES = {
   gpu512: { label: 'Standard', delegate: 'GPU', model: S512 },
   gpu1024: { label: 'Fine', delegate: 'GPU', model: S1024 },
+  gpu512full: { label: 'Standard, full precision', delegate: 'GPU', model: S512 },
   cpu512: { label: 'Processor only', delegate: 'CPU', model: S512 },
 } as const;
 export type Mode = keyof typeof MODES;

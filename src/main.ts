@@ -11,7 +11,7 @@ const ctx = view.getContext('2d')!;
 const seek = $<HTMLInputElement>('seek');
 const scrub = $<HTMLInputElement>('scrub');
 
-const VERSION = '0.3';
+const VERSION = '0.4';
 type Panel = 'model' | 'pick' | 'mark' | 'run' | 'result' | 'test' | 'error';
 interface Shot { jpeg: Blob; masks: FrameMasks; time: number }
 
@@ -453,7 +453,7 @@ $('mode').addEventListener('change', (e) => {
 
 function showResults(now = ''): void {
   const done = describe(savedResults());
-  $('testText').textContent = [done, now].filter(Boolean).join('\n\n') || 'Three ways of running the tracker, about 85 MB to download.';
+  $('testText').textContent = [done, now].filter(Boolean).join('\n\n') || 'Tries four ways of running the tracker on this phone.';
   report = `Censor self-test ${VERSION}\n${done}\n${navigator.userAgent}`;
   $<HTMLButtonElement>('testCopy').disabled = !done;
 }

@@ -5,6 +5,7 @@
  * iOS closes the page (WebKit bug 304810), and a full-precision 1024 px model went over the same limit.
  */
 import { FilesetResolver, MaskTracker, type ObjectSelection } from '@mediapipe/tasks-vision';
+import { openGpu, type Gpu, type GpuLog } from './gpu';
 import { MASK, type FrameMasks } from './censor';
 import { MODES, type Mode } from './models';
 
@@ -70,15 +71,30 @@ export class Engine {
   maskSize = '';
   private clock = 0;
 
-  private constructor(private tracker: MaskTracker, readonly mode: Mode) {}
+  /** The tracker's own confidence in person A on the last frame, for reports. */
+  scoreA = NaN;
+
+  private constructor(private tracker: MaskTracker, readonly mode: Mode, private gpu: Gpu | null) {}
+
+  get gpuLog(): GpuLog | null {
+    return this.gpu?.log ?? null;
+  }
 
   static async create(model: Uint8Array, mode: Mode): Promise<Engine> {
     const files = await FilesetResolver.forMaskTracker(new URL('./engine', document.baseURI).href);
-    const tracker = await MaskTracker.createFromOptions(files, {
-      baseOptions: { modelAssetBuffer: model, delegate: MODES[mode].delegate },
-      maskType: 'OBJECT_MASKS',
-    });
-    return new Engine(tracker, mode);
+    const gpu = MODES[mode].delegate === 'GPU' ? await openGpu(mode !== 'gpu512full') : null;
+    try {
+      const tracker = await MaskTracker.createFromOptions(files, {
+        baseOptions: { modelAssetBuffer: model, delegate: MODES[mode].delegate },
+        maskType: 'OBJECT_MASKS',
+        ...(gpu ? { gpuOptions: { device: gpu.device } } : {}),
+      });
+      return new Engine(tracker, mode, gpu);
+    } catch (e) {
+      const seen = gpu?.log.errors.join(' | ');
+      gpu?.device.destroy();
+      throw seen ? new Error(`${e instanceof Error ? e.message : String(e)} [${seen}]`) : e;
+    }
   }
 
   /** Forgets everyone and starts again from these taps, which belong to the next frame given to `next`. */
@@ -93,6 +109,7 @@ export class Engine {
     this.clock += 33;
     const { objects } = await this.tracker.trackForVideo(frame, this.clock);
     this.took = performance.now() - start;
+    this.scoreA = objects.find((p) => p.id === ID.a)?.score ?? NaN;
     const get = (who: Who) => {
       const o = objects.find((p) => p.id === ID[who]);
       if (o?.mask) this.maskSize = `${o.mask.width}x${o.mask.height}`;
@@ -103,5 +120,6 @@ export class Engine {
 
   close(): void {
     this.tracker.close();
+    this.gpu?.device.destroy();
   }
 }

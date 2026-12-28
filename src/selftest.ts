@@ -7,12 +7,12 @@ import { Engine } from './engine';
 import { MODES, isMode, loadModel, type Mode } from './models';
 import { stage } from './trail';
 
-const KEY = 'censor-selftest';
+const KEY = 'censor-selftest-4'; // new number when results of older versions no longer count
 const W = 720;
 const H = 1280;
-const FRAMES: Record<Mode, number> = { gpu512: 40, cpu512: 8, gpu1024: 40 };
+const FRAMES: Record<Mode, number> = { gpu512: 40, gpu512full: 40, cpu512: 8, gpu1024: 40 };
 /** Most promising first, most memory-hungry last. */
-const ORDER: Mode[] = ['gpu512', 'cpu512', 'gpu1024'];
+const ORDER: Mode[] = ['gpu512', 'gpu512full', 'gpu1024', 'cpu512'];
 
 export type Results = Partial<Record<Mode, string>>;
 export function savedResults(): Results {
@@ -123,6 +123,7 @@ async function one(mode: Mode, say: (text: string) => void): Promise<string> {
   document.getElementById('testPictures')!.append(picture);
   const times: number[] = [];
   const matches: number[] = [];
+  const scores: number[] = [];
   const total = FRAMES[mode];
   try {
     for (let i = 0; i < total; i++) {
@@ -139,6 +140,7 @@ async function one(mode: Mode, say: (text: string) => void): Promise<string> {
       const m = await engine.next(s.canvas);
       times.push(engine.took);
       matches.push(match(m, s.truth));
+      scores.push(engine.scoreA);
       if (i === 0 || i === total - 1) {
         // First and last frame side by side: A hidden, both outlines on.
         const out = document.createElement('canvas');
@@ -155,10 +157,13 @@ async function one(mode: Mode, say: (text: string) => void): Promise<string> {
   }
   const rest = times.slice(3);
   const end = times.slice(-Math.max(3, total >> 2));
+  const good = matches[0] > 80 && matches.at(-1)! > 80;
+  const g = engine.gpuLog;
   return (
-    `works. ${Math.round(median(rest))} ms a frame for two people (first ${Math.round(times[0])}, last quarter ` +
+    `${good ? 'WORKS' : 'runs, but tracks wrongly'}. ${Math.round(median(rest))} ms a frame for two people (first ${Math.round(times[0])}, last quarter ` +
     `${Math.round(median(end))}), start ${Math.round(start)} ms, match first ${matches[0].toFixed(1)}%, ` +
-    `lowest ${Math.min(...matches).toFixed(1)}%, last ${matches.at(-1)!.toFixed(1)}%, mask ${engine.maskSize}`
+    `lowest ${Math.min(...matches).toFixed(1)}%, last ${matches.at(-1)!.toFixed(1)}%, score ${scores[0].toFixed(1)} to ${scores.at(-1)!.toFixed(1)}` +
+    (g ? `, shaders ${g.shaders}, cleaned ${g.cleaned}, GPU errors ${g.errorCount}${g.errors.map((e) => `\n  ${e}`).join('')}` : '')
   );
 }
 
