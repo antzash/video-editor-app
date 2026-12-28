@@ -62,7 +62,7 @@ function toMap(seq: Float32Array): Float32Array {
 }
 
 /** 1024 x 1024 -> 256 x 256, averaging each 4 x 4 square. */
-function shrink(big: Float32Array): Float32Array {
+function shrink(big: Float32Array): Float32Array<ArrayBuffer> {
   if (big.length !== SIDE * SIDE) throw new Error(`Unexpected mask size ${big.length}`);
   const out = new Float32Array(MASK * MASK);
   for (let y = 0; y < SIDE; y++)
