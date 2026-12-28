@@ -2,7 +2,7 @@
 
 Hides one person in a video while leaving another visible. Everything runs in the browser on your device.
 
-**Status: tracking test (0.2).** It tracks a short clip, shows the censored preview and measures speed. Export and
+**Status: tracking test (0.3).** It tracks a short clip, shows the censored preview and measures speed. Export and
 hand correction are not built yet.
 
 ## Privacy
@@ -17,24 +17,24 @@ hand correction are not built yet.
     npm run dev      # local
     npm run build    # type-checks, writes docs/ (served by GitHub Pages)
 
-Needs WebGPU and WebAssembly JSPI: iOS 27 or later, or a current Chrome or Edge. The engine's other WebGPU build
-crashes iPhones (WebKit bug 304810), so it is not used.
+Needs WebGPU and WebAssembly JSPI: iOS 27 or later, or a current Chrome or Edge. 
 
-`?selftest` runs the model on a drawn scene and reports accuracy and speed. `?backend=wasm` runs on the CPU. It is slow and only for checking.
+`?selftest` runs the tracker on a drawn scene and reports accuracy and speed.
 
 ## Layout
 
-- `src/tracker.ts` EdgeTAM: encoder, memory bank, decoder
+- `src/engine.ts` MediaPipe Mask Tracker (EdgeTAM)
 - `src/censor.ts` mask rules and drawing
 - `src/video.ts` frame reading
-- `src/models.ts` model download and cache
+- `src/models.ts` model download, SHA-256 check and cache
+- `src/selftest.ts` accuracy and speed check
+- `src/trail.ts` crash notes
 - `src/main.ts` screens
 
 ## Credits
 
-- [EdgeTAM](https://github.com/facebookresearch/EdgeTAM) (Apache-2.0), ONNX export by
-  [jax-image-tools](https://huggingface.co/jax-image-tools/edgetam-video-onnx)
-- Memory-bank logic and the constants in `src/constants.json` follow
-  [jutsuhq/edgetam-onnx](https://github.com/jutsuhq/edgetam-onnx). MIT License, Copyright (c) 2026 edgetam-onnx contributors:
-  see `THIRD_PARTY_LICENSES.txt`
-- [ONNX Runtime Web](https://github.com/microsoft/onnxruntime) (MIT), [Mediabunny](https://github.com/Vanilagy/mediabunny) (MPL-2.0)
+- [MediaPipe Tasks Vision](https://www.npmjs.com/package/@mediapipe/tasks-vision) 1.5.0 (Apache-2.0). It tries to send
+  usage statistics to Google; this page's Content Security Policy blocks that.
+- [EdgeTAM](https://github.com/facebookresearch/EdgeTAM) (Apache-2.0), converted by
+  [litert-community](https://huggingface.co/litert-community/MediaPipe-MaskTracker-EdgeTAM)
+- [Mediabunny](https://github.com/Vanilagy/mediabunny) (MPL-2.0)

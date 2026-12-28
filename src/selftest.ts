@@ -1,72 +1,163 @@
-/** Runs the model on a drawn scene with a known answer: ?selftest */
-import { MASK, SIDE, type MaskResult, type Tracker } from './tracker';
+/**
+ * ?selftest tries each way of running the tracker on a drawn scene with a known answer. Results are kept between
+ * visits, so when Safari closes the page the crash is recorded and the test goes on with the next one.
+ */
+import { MASK, type FrameMasks } from './censor';
+import { Engine } from './engine';
+import { MODES, isMode, loadModel, type Mode } from './models';
+import { stage } from './trail';
 
-function scene(step: number): { image: ImageData; truth: Uint8Array } {
-  const c = document.createElement('canvas');
-  c.width = c.height = SIDE;
-  const g = c.getContext('2d', { willReadFrequently: true })!;
-  const figure = (x: number, y: number) => {
+const KEY = 'censor-selftest';
+const W = 720;
+const H = 1280;
+const FRAMES: Record<Mode, number> = { gpu512: 40, cpu512: 8, gpu1024: 40 };
+/** Most promising first, most memory-hungry last. */
+const ORDER: Mode[] = ['gpu512', 'cpu512', 'gpu1024'];
+
+export type Results = Partial<Record<Mode, string>>;
+export function savedResults(): Results {
+  try {
+    return JSON.parse(localStorage.getItem(KEY) ?? '{}') as Results;
+  } catch {
+    return {};
+  }
+}
+export function saveResult(mode: Mode, text: string): void {
+  try {
+    localStorage.setItem(KEY, JSON.stringify({ ...savedResults(), [mode]: text }));
+  } catch {
+    /* Private browsing. */
+  }
+}
+export const clearResults = () => localStorage.removeItem(KEY);
+export const describe = (r: Results) =>
+  ORDER.filter((m) => r[m]).map((m) => `${MODES[m].label} (${m}): ${r[m]}`).join('\n\n');
+
+/** Two people whose hands meet; A's arm lies across B. Both share a skin tone, as real hands do. */
+function scene(step: number): { canvas: HTMLCanvasElement; truth: Uint8Array } {
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const g = canvas.getContext('2d', { willReadFrequently: true })!;
+  const near = Math.min(1, step / 5);
+  const ax = 170 + 50 * near;
+  const bx = W - 170 - 50 * near;
+  const person = (x: number, dir: number, shirt: string, trousers: string, hair: string, skin: string) => {
+    g.fillStyle = trousers;
     g.beginPath();
-    g.arc(x, y - 190, 80, 0, 7);
+    g.roundRect(x - 80, 760, 160, 400, 24);
     g.fill();
+    g.fillStyle = shirt;
     g.beginPath();
-    g.roundRect(x - 100, y - 100, 200, 400, 50);
+    g.roundRect(x - 100, 440, 200, 360, 50);
     g.fill();
+    g.fillStyle = skin;
+    g.beginPath();
+    g.ellipse(x, 340, 66, 86, 0, 0, 7);
+    g.fill();
+    g.fillStyle = hair;
+    g.beginPath();
+    g.ellipse(x, 296, 72, 56, 0, 0, 7);
+    g.fill();
+    g.lineCap = 'round';
+    g.lineWidth = 56;
+    g.strokeStyle = shirt;
+    g.beginPath();
+    g.moveTo(x + dir * 70, 500);
+    g.lineTo(x + dir * 130, 640);
+    g.stroke();
+    g.lineWidth = 40;
+    g.strokeStyle = skin;
+    g.beginPath();
+    g.moveTo(x + dir * 130, 640);
+    g.lineTo(x + dir * 190, 660);
+    g.stroke();
   };
-  const x = 300 + step * 12;
-  g.fillStyle = '#fff';
-  figure(x, 520);
+  const a = (flat?: string) =>
+    person(ax, 1, flat ?? '#b5532c', flat ?? '#34302e', flat ?? '#2a1c14', flat ?? '#b98363');
+  a('#fff');
   const small = document.createElement('canvas');
   small.width = small.height = MASK;
   const s = small.getContext('2d')!;
-  s.drawImage(c, 0, 0, MASK, MASK);
-  const alpha = s.getImageData(0, 0, MASK, MASK).data;
-  const truth = new Uint8Array(MASK * MASK).map((_, i) => (alpha[i * 4 + 3] > 127 ? 1 : 0));
-  const sky = g.createLinearGradient(0, 0, 0, SIDE);
-  sky.addColorStop(0, '#9fb7a8');
-  sky.addColorStop(1, '#5d6f5f');
-  g.fillStyle = sky;
-  g.fillRect(0, 0, SIDE, SIDE);
-  g.fillStyle = '#2f55c8';
-  figure(740, 540);
-  g.fillStyle = '#d8602f';
-  figure(x, 520);
-  return { image: g.getImageData(0, 0, SIDE, SIDE), truth };
+  s.imageSmoothingQuality = 'high';
+  s.drawImage(canvas, 0, 0, MASK, MASK);
+  const px = s.getImageData(0, 0, MASK, MASK).data;
+  const truth = new Uint8Array(MASK * MASK).map((_, i) => (px[i * 4 + 3] > 127 ? 1 : 0));
+  g.clearRect(0, 0, W, H);
+  const wall = g.createLinearGradient(0, 0, 0, H);
+  wall.addColorStop(0, '#c9cdc4');
+  wall.addColorStop(1, '#7f867a');
+  g.fillStyle = wall;
+  g.fillRect(0, 0, W, H);
+  person(bx, -1, '#2d4f8f', '#4a4436', '#4d3a28', '#c08d6c');
+  a();
+  return { canvas, truth };
 }
 
-function overlap(m: MaskResult, truth: Uint8Array): number {
+function match(m: FrameMasks, truth: Uint8Array): number {
   let both = 0;
   let either = 0;
   for (let i = 0; i < truth.length; i++) {
-    const on = m.score > 0 && m.logits[i] > 0;
+    const on = m.a !== null && m.a[i] > 0;
     if (on && truth[i]) both++;
     if (on || truth[i]) either++;
   }
-  return both / either;
+  return (both / either) * 100;
+}
+const median = (v: number[]) => [...v].sort((p, q) => p - q)[v.length >> 1];
+
+async function one(mode: Mode, say: (text: string) => void): Promise<string> {
+  const { label } = MODES[mode];
+  stage(`selftest:${mode}:downloading`);
+  const model = await loadModel(mode, (f) => say(`${label}: downloading ${Math.round(f * 100)}%`));
+  say(`${label}: starting`);
+  stage(`selftest:${mode}:starting`);
+  const t = performance.now();
+  const engine = await Engine.create(model, mode);
+  const start = performance.now() - t;
+  const times: number[] = [];
+  const matches: number[] = [];
+  const total = FRAMES[mode];
+  try {
+    for (let i = 0; i < total; i++) {
+      const s = scene(i);
+      stage(`selftest:${mode}:frame ${i + 1} of ${total}`);
+      if (i === 0)
+        engine.start([
+          { who: 'a', x: 170 / W, y: 620 / H },
+          { who: 'a', x: 170 / W, y: 350 / H },
+          { who: 'b', x: 1 - 170 / W, y: 620 / H },
+        ]);
+      const m = await engine.next(s.canvas);
+      times.push(engine.took);
+      matches.push(match(m, s.truth));
+      say(`${label}: frame ${i + 1} of ${total}, ${Math.round(engine.took)} ms`);
+      await new Promise((r) => setTimeout(r));
+    }
+  } finally {
+    engine.close();
+  }
+  const rest = times.slice(3);
+  const end = times.slice(-Math.max(3, total >> 2));
+  return (
+    `works. ${Math.round(median(rest))} ms a frame for two people (first ${Math.round(times[0])}, last quarter ` +
+    `${Math.round(median(end))}), start ${Math.round(start)} ms, match first ${matches[0].toFixed(1)}%, ` +
+    `lowest ${Math.min(...matches).toFixed(1)}%, last ${matches.at(-1)!.toFixed(1)}%, mask ${engine.maskSize}`
+  );
 }
 
-export async function selfTest(tracker: Tracker, say: (text: string) => void, frames = 5): Promise<string> {
-  const lines: string[] = [];
-  const first = scene(0);
-  await tracker.encode(first.image);
-  const { track, mask } = await tracker.seed([
-    { x: 300 / SIDE, y: 560 / SIDE, label: 1 },
-    { x: 740 / SIDE, y: 580 / SIDE, label: 0 },
-  ]);
-  const add = (i: number, m: MaskResult, truth: Uint8Array) => {
-    const t = tracker.timing;
-    lines.push(
-      `Frame ${i}: match ${(overlap(m, truth) * 100).toFixed(1)}%, score ${m.score.toFixed(1)}, ` +
-        `encode ${t.encode.toFixed(0)} attend ${t.attend.toFixed(0)} decode ${t.decode.toFixed(0)} remember ${t.remember.toFixed(0)} ms`,
-    );
-    say(lines.join('\n'));
-  };
-  add(0, mask, first.truth);
-  for (let i = 1; i < frames; i++) {
-    const s = scene(i);
-    await tracker.encode(s.image);
-    add(i, await tracker.step(track), s.truth);
+/** Runs what has no result yet. `only` limits it, as in ?selftest=cpu512 */
+export async function selfTest(only: string | null, say: (now: string) => void): Promise<void> {
+  const modes = isMode(only) ? [only] : ORDER;
+  for (const mode of modes) {
+    if (savedResults()[mode]) continue;
+    try {
+      saveResult(mode, await one(mode, say));
+    } catch (e) {
+      saveResult(mode, `failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    stage(null);
+    say('');
+    await new Promise((r) => setTimeout(r, 1500)); // time for Safari to take back memory
   }
-  tracker.release();
-  return lines.join('\n');
 }

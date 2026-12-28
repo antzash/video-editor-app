@@ -12,7 +12,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./icon.png">
 <link rel="icon" href="./icon.png">
-  <script type="module" crossorigin src="./assets/index-Dk0Wjk6J.js"></script>
+  <script type="module" crossorigin src="./assets/index-DJl-yPxU.js"></script>
   <link rel="stylesheet" crossorigin href="./assets/index-AmLHdiPA.css">
 </head>
 <body>
@@ -29,8 +29,9 @@
 
   <section id="p-test" hidden>
     <h2>Self-test</h2>
-    <p id="testText" class="log">Starting</p>
-    <button id="testCopy" class="main">Copy test report</button>
+    <p id="testText" class="log"></p>
+    <button id="testGo" class="main">Start</button>
+    <button id="testCopy" disabled>Copy test report</button>
   </section>
 
   <section id="p-model" hidden>
@@ -39,7 +40,7 @@
       <button id="crashCopy">Copy details</button>
     </div>
     <h2>Get the tracking model</h2>
-    <p>62 MB, downloaded once. After that, videos are read and tracked on this phone and are never uploaded.</p>
+    <p>37 MB, downloaded once. After that, videos are read and tracked on this phone and are never uploaded.</p>
     <progress id="bar" max="1" value="0" hidden></progress>
     <button id="download" class="main">Download model</button>
   </section>
@@ -49,6 +50,9 @@
     <p>Best first test: a short clip of two people whose hands touch or overlap.</p>
     <label class="main button" for="file">Choose video</label>
     <input id="file" type="file" accept="video/*" class="sr">
+    <label class="row" for="mode"><span>Tracking detail</span>
+      <select id="mode"><option value="gpu512">Standard</option><option value="gpu1024">Fine, more memory</option><option value="cpu512">Processor only, slow</option></select>
+    </label>
   </section>
 
   <section id="p-mark" hidden>

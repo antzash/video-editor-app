@@ -1,90 +1,74 @@
-/** Fetches the EdgeTAM graphs once from a pinned revision and keeps them in the browser's Cache Storage. */
+/** The tracking models: downloaded once, checked against their published SHA-256, kept in Cache Storage. */
 
-const REVISION = '8ca3d3e4169938e65b552cdf14542fde25e8badb';
 const BASE: string =
   import.meta.env.VITE_MODEL_BASE ??
-  `https://huggingface.co/jax-image-tools/edgetam-video-onnx/resolve/${REVISION}/`;
-const CACHE = `edgetam-${REVISION.slice(0, 8)}`;
+  'https://huggingface.co/litert-community/MediaPipe-MaskTracker-EdgeTAM/resolve/main/';
+const CACHE = 'edgetam-mediapipe-1';
 
-export const GRAPHS = ['vision_encoder', 'mask_decoder', 'memory_attention', 'memory_encoder'] as const;
-export type GraphName = (typeof GRAPHS)[number];
-
-/** Approximate bytes, used for the progress bar until the server states the real size. */
-const APPROX: Record<GraphName, number> = {
-  vision_encoder: 18.9e6,
-  mask_decoder: 17.0e6,
-  memory_attention: 19.9e6,
-  memory_encoder: 6.4e6,
+const S512 = {
+  file: 'edgetam_S512_m2_fp16.task',
+  bytes: 36_718_439,
+  sha256: '7db57811cc546e85f6437bf84f99b32ed9d01da563e202fd9148124246aa8c5e',
+};
+const S1024 = {
+  file: 'edgetam_S1024_m2_fp16.task',
+  bytes: 45_524_584,
+  sha256: '796b63ffc499f8efa3d00dba26da165102d50a385083794e9f627f7f5c522fe9',
 };
 
-const url = (name: GraphName) => new URL(`${name}.onnx`, new URL(BASE, location.href)).href;
+export const MODES = {
+  gpu512: { label: 'Standard', delegate: 'GPU', model: S512 },
+  gpu1024: { label: 'Fine', delegate: 'GPU', model: S1024 },
+  cpu512: { label: 'Processor only', delegate: 'CPU', model: S512 },
+} as const;
+export type Mode = keyof typeof MODES;
+export const isMode = (v: string | null): v is Mode => v !== null && v in MODES;
+
+const url = (mode: Mode) => new URL(MODES[mode].model.file, new URL(BASE, location.href)).href;
 
 async function openCache(): Promise<Cache | null> {
   try {
+    // Left behind by versions before 0.3.
+    for (const key of await caches.keys()) if (key !== CACHE && key.startsWith('edgetam-')) await caches.delete(key);
     return await caches.open(CACHE);
   } catch {
     return null; // Private browsing can refuse storage; the model is then downloaded each visit.
   }
 }
 
-export async function modelsAreCached(): Promise<boolean> {
-  const cache = await openCache();
-  if (!cache) return false;
-  const hits = await Promise.all(GRAPHS.map((g) => cache.match(url(g))));
-  return hits.every(Boolean);
+export async function isDownloaded(mode: Mode): Promise<boolean> {
+  return Boolean(await (await openCache())?.match(url(mode)));
 }
 
-/** Reads one graph's bytes. Only graphs the cache refused are held in memory, so starting the model stays small. */
-export type GraphSource = (name: GraphName) => Promise<Uint8Array>;
-
-export async function loadModels(onProgress: (fraction: number) => void): Promise<GraphSource> {
+export async function loadModel(mode: Mode, onProgress: (fraction: number) => void): Promise<Uint8Array> {
+  const { bytes, sha256, file } = MODES[mode].model;
   const cache = await openCache();
-  const done: Record<string, number> = {};
-  const size: Record<string, number> = { ...APPROX };
-  const report = () => {
-    const total = GRAPHS.reduce((s, g) => s + size[g], 0);
-    onProgress(Math.min(1, GRAPHS.reduce((s, g) => s + (done[g] ?? 0), 0) / total));
-  };
+  const hit = await cache?.match(url(mode));
+  if (hit) return new Uint8Array(await hit.arrayBuffer());
 
-  const held = new Map<GraphName, Uint8Array>();
-  for (const name of GRAPHS) {
-    if (await cache?.match(url(name))) {
-      done[name] = size[name];
-      report();
-      continue;
-    }
-    const res = await fetch(url(name), { credentials: 'omit', referrerPolicy: 'no-referrer' });
-    if (!res.ok || !res.body) throw new Error(`Model download failed (${name}: HTTP ${res.status})`);
-    const stated = Number(res.headers.get('content-length'));
-    if (stated > 0) size[name] = stated;
-    const chunks: Uint8Array<ArrayBuffer>[] = [];
-    let bytes = 0;
-    const reader = res.body.getReader();
-    for (;;) {
-      const { done: end, value } = await reader.read();
-      if (end) break;
-      chunks.push(value);
-      bytes += value.length;
-      done[name] = bytes;
-      report();
-    }
-    const blob = new Blob(chunks);
-    try {
-      if (!cache) throw new Error('no cache');
-      await cache.put(url(name), new Response(blob));
-    } catch {
-      held.set(name, new Uint8Array(await blob.arrayBuffer()));
-    }
-    done[name] = size[name] = bytes;
-    report();
+  const res = await fetch(url(mode), { credentials: 'omit', referrerPolicy: 'no-referrer' });
+  if (!res.ok || !res.body) throw new Error(`Model download failed (HTTP ${res.status})`);
+  // One buffer of the known size, so the file is never held twice.
+  const data = new Uint8Array(bytes);
+  let at = 0;
+  const reader = res.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (at + value.length > bytes) throw new Error(`${file} is larger than expected.`);
+    data.set(value, at);
+    at += value.length;
+    onProgress(at / bytes);
   }
-  void navigator.storage?.persist?.().catch(() => false);
-  return async (name) => {
-    const data = held.get(name);
-    held.delete(name);
-    if (data) return data;
-    const hit = await cache?.match(url(name));
-    if (!hit) throw new Error(`The browser dropped part of the model (${name}). Reload to download it again.`);
-    return new Uint8Array(await hit.arrayBuffer());
-  };
+  if (at !== bytes) throw new Error('The model download was cut short. Try again.');
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+  if ([...digest].map((b) => b.toString(16).padStart(2, '0')).join('') !== sha256)
+    throw new Error(`${file} is not the file this app was built for, so it was not used.`);
+  try {
+    await cache?.put(url(mode), new Response(data));
+    void navigator.storage?.persist?.().catch(() => false);
+  } catch {
+    /* Storage full: carry on with the copy in memory. */
+  }
+  return data;
 }

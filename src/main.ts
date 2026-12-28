@@ -1,7 +1,7 @@
-import { drawCensored, drawTint, pack, type FrameMasks, type Look } from './censor';
-import { loadModels, modelsAreCached } from './models';
-import { SIDE, Tracker, type Backend, type Tap, type Timing, type Track } from './tracker';
-import { selfTest } from './selftest';
+import { drawCensored, drawTint, type FrameMasks, type Look } from './censor';
+import { Engine, type Tap, type Who } from './engine';
+import { MODES, isDownloaded, isMode, loadModel, type Mode } from './models';
+import { clearResults, describe, saveResult, savedResults, selfTest } from './selftest';
 import { lastCrash, stage } from './trail';
 import { openClip, type Clip } from './video';
 
@@ -11,31 +11,24 @@ const ctx = view.getContext('2d')!;
 const seek = $<HTMLInputElement>('seek');
 const scrub = $<HTMLInputElement>('scrub');
 
-type Who = 'a' | 'b';
-type Panel = 'model' | 'pick' | 'mark' | 'run' | 'result' | 'error';
+const VERSION = '0.3';
+type Panel = 'model' | 'pick' | 'mark' | 'run' | 'result' | 'test' | 'error';
 interface Shot { jpeg: Blob; masks: FrameMasks; time: number }
 
-let tracker: Tracker | null = null;
+let engine: Engine | null = null;
 let clip: Clip | null = null;
-let taps: { who: Who; x: number; y: number }[] = [];
+let taps: Tap[] = [];
 let shots: Shot[] = [];
 let report = '';
 let loadMs = 0;
 
-/** The frame being marked, and its copy for the model. */
+/** The frame being marked. */
 const still = document.createElement('canvas');
-const square = document.createElement('canvas');
-square.width = square.height = SIDE;
-const squareCtx = square.getContext('2d', { willReadFrequently: true })!;
-squareCtx.imageSmoothingQuality = 'high';
 let stillTime = 0;
-/** Changes with every new still, so a slow encode of an old one is never mistaken for the current one. */
-let stillId = 0;
-let encodedId = -1;
 let stillMasks: FrameMasks = { a: null, b: null };
 
 function show(panel: Panel): void {
-  for (const p of ['model', 'pick', 'mark', 'run', 'result', 'error']) $(`p-${p}`).hidden = p !== panel;
+  for (const p of ['model', 'pick', 'mark', 'run', 'result', 'test', 'error']) $(`p-${p}`).hidden = p !== panel;
   $('stage').hidden = !['mark', 'run', 'result'].includes(panel);
 }
 const status = (text: string) => ($('status').textContent = text);
@@ -69,42 +62,38 @@ function exclusive<T>(job: () => Promise<T>): Promise<T> {
 // ---- Model ------------------------------------------------------------------------------------------------------
 
 const params = new URLSearchParams(location.search);
-
-async function pickBackend(): Promise<Backend | null> {
-  if (params.get('backend') === 'wasm') return 'wasm'; // slow; for checking only
-  if (!navigator.gpu) return null;
-  return (await navigator.gpu.requestAdapter()) ? 'webgpu' : null;
+const MODE_KEY = 'censor-mode';
+let mode: Mode = 'gpu512';
+try {
+  const saved = localStorage.getItem(MODE_KEY);
+  if (isMode(saved)) mode = saved;
+} catch {
+  /* Private browsing. */
 }
 
-async function prepare(backend: Backend): Promise<void> {
-  $('download').hidden = true;
+async function prepare(): Promise<void> {
+  engine?.close();
+  engine = null;
+  show('model');
+  $('crash').hidden = $('download').hidden = true;
   const bar = $<HTMLProgressElement>('bar');
   bar.hidden = false;
+  bar.value = 0;
   status('Loading the model');
-  $('crash').hidden = true;
-  stage('downloading the model');
-  const source = await loadModels((f) => {
+  stage(`downloading the model (${mode})`);
+  const model = await loadModel(mode, (f) => {
     bar.value = f;
-    status(f < 1 ? `Loading ${Math.round(f * 100)}%` : 'Starting the model');
+    status(`Loading ${Math.round(f * 100)}%`);
   });
+  bar.value = 1;
+  status('Starting the model');
+  stage(`starting the model (${mode})`);
   const start = performance.now();
-  tracker = await Tracker.create(source, backend, (g) => {
-    status(`Starting ${g.replace('_', ' ')}`);
-    stage(`starting the model (${g})`);
-  });
+  engine = await Engine.create(model, mode);
   loadMs = performance.now() - start;
   stage(null);
-  if (params.has('selftest')) {
-    $('p-model').hidden = true;
-    $('p-test').hidden = false;
-    status('Self-test running');
-    stage('running the self-test');
-    report = `Self-test 0.2, ${backend}, model start ${ms(loadMs)}\n${await selfTest(tracker, (t) => ($('testText').textContent = t))}\n${navigator.userAgent}`;
-    stage(null);
-    status('Self-test done');
-    return;
-  }
-  status(backend === 'webgpu' ? 'Ready, using the GPU' : 'Ready, using the CPU (slow)');
+  status('Ready');
+  $<HTMLSelectElement>('mode').value = mode;
   show('pick');
 }
 
@@ -146,7 +135,6 @@ async function goTo(seconds: number): Promise<void> {
       if (!f) continue;
       still.getContext('2d')!.drawImage(f.canvas, 0, 0);
       stillTime = f.time;
-      stillId++;
       markVersion++;
       stillMasks = { a: null, b: null };
       taps = [];
@@ -182,34 +170,21 @@ function drawMark(): void {
       : 'If a colour spills onto the wrong person, pick the right person and tap that spot.';
 }
 
-/** A tap on one person also tells the tracker "not this" about the other. */
-const tapsFor = (who: Who): Tap[] => taps.map((t) => ({ x: t.x, y: t.y, label: t.who === who ? 1 : 0 }));
 const tapped = (who: Who) => taps.some((t) => t.who === who);
-
-function encodeSquare(source: CanvasImageSource): Promise<void> {
-  squareCtx.drawImage(source, 0, 0, SIDE, SIDE);
-  return tracker!.encode(squareCtx.getImageData(0, 0, SIDE, SIDE));
-}
 
 function refreshMarks(): void {
   drawMark();
   const version = ++markVersion;
   void exclusive(async () => {
-    if (version !== markVersion || !tracker) return;
+    if (version !== markVersion || !engine) return;
     try {
       busy('Finding outline');
       stage('finding an outline');
-      if (encodedId !== stillId) {
-        const id = stillId;
-        await encodeSquare(still);
-        encodedId = id;
+      let masks: FrameMasks = { a: null, b: null };
+      if (taps.length) {
+        engine.start(taps);
+        masks = await engine.next(still);
       }
-      const find = async (who: Who) => {
-        if (!tapped(who)) return null;
-        const m = await tracker!.preview(tapsFor(who));
-        return pack(m.logits, m.score);
-      };
-      const masks = { a: await find('a'), b: await find('b') };
       if (version !== markVersion) return;
       stillMasks = masks;
       drawMark();
@@ -227,14 +202,13 @@ function refreshMarks(): void {
 let stopRequested = false;
 
 async function run(): Promise<void> {
-  if (!clip || !tracker) return;
+  if (!clip || !engine) return;
   const theClip = clip;
-  const model = tracker;
+  const model = engine;
   const seconds = Number($<HTMLSelectElement>('length').value);
   const expected = Math.max(1, Math.round(Math.min(seconds, theClip.start + theClip.duration - stillTime) * Math.min(30, theClip.fps || 30)));
   const bar = $<HTMLProgressElement>('runBar');
   stopRequested = false;
-  encodedId = -1;
   shots = [];
   bar.value = 0;
   $('runText').textContent = 'Starting';
@@ -249,29 +223,17 @@ async function run(): Promise<void> {
   }
 
   const total: number[] = [];
-  const parts: (Timing & { read: number })[] = [];
-  const tracks: Partial<Record<Who, Track>> = {};
+  const parts: { read: number; track: number }[] = [];
   const people = (['a', 'b'] as const).filter(tapped);
   const look: Look = { style: 'solid', margin: 2, outlines: true };
   try {
+    model.start(taps);
     let mark = performance.now();
     for await (const frame of theClip.frames(stillTime, seconds)) {
       const read = performance.now() - mark;
       stage(`tracking, frame ${shots.length + 1} of ${theClip.sourceSize} ${theClip.codec}`);
-      await encodeSquare(frame.canvas);
-      const masks: FrameMasks = { a: null, b: null };
-      for (const who of people) {
-        const track = tracks[who];
-        if (track) {
-          const m = await model.step(track);
-          masks[who] = pack(m.logits, m.score);
-        } else {
-          const s = await model.seed(tapsFor(who));
-          tracks[who] = s.track;
-          masks[who] = pack(s.mask.logits, s.mask.score);
-        }
-      }
-      parts.push({ ...model.timing, read });
+      const masks = await model.next(frame.canvas);
+      parts.push({ read, track: model.took });
       total.push(performance.now() - mark);
 
       // Not counted: keeping the frame and drawing the live preview.
@@ -288,7 +250,6 @@ async function run(): Promise<void> {
       await new Promise((r) => setTimeout(r));
       mark = performance.now();
     }
-    model.release();
   } finally {
     stage(null);
     void lock?.release();
@@ -297,7 +258,7 @@ async function run(): Promise<void> {
   finish(total, parts, people.length, theClip);
 }
 
-function finish(total: number[], parts: (Timing & { read: number })[], people: number, c: Clip): void {
+function finish(total: number[], parts: { read: number; track: number }[], people: number, c: Clip): void {
   // The first frames set up GPU programs, so they are left out of the averages.
   const skip = total.length > 12 ? 8 : 0;
   const steady = total.slice(skip);
@@ -305,7 +266,7 @@ function finish(total: number[], parts: (Timing & { read: number })[], people: n
   const third = Math.max(1, Math.floor(steady.length / 3));
   const early = median(steady.slice(0, third));
   const late = median(steady.slice(-third));
-  const part = (k: keyof (Timing & { read: number })) => median(parts.slice(skip).map((p) => p[k]));
+  const part = (k: 'read' | 'track') => median(parts.slice(skip).map((p) => p[k]));
   const lost = shots.map((s, i) => (s.masks.a ? -1 : i)).filter((i) => i >= 0);
   const rows: [string, string][] = [
     ['Each frame', ms(mid)],
@@ -313,9 +274,7 @@ function finish(total: number[], parts: (Timing & { read: number })[], people: n
     ['A 1-minute video at 30 fps would take', span((1800 * mid) / 1000)],
     ['People tracked', String(people)],
     ['Reading the video', ms(part('read'))],
-    ['Looking at the picture', ms(part('encode'))],
-    ['Remembering who is who', ms(part('attend') + part('remember'))],
-    ['Drawing the outline', ms(part('decode'))],
+    ['Following the people', ms(part('track'))],
     ['Start of clip, end of clip', `${ms(early)}, ${ms(late)}`],
   ];
   $('stats').replaceChildren(
@@ -328,11 +287,11 @@ function finish(total: number[], parts: (Timing & { read: number })[], people: n
     }),
   );
   report = [
-    'Censor tracking test 0.2',
+    `Censor tracking test ${VERSION}, ${mode}`,
     ...rows.map(([k, v]) => `${k}: ${v}`),
     `Frames: ${shots.length}, A not found in: ${lost.length}`,
     `First frame: ${ms(total[0])}, slowest after that: ${ms(Math.max(...total.slice(1), 0))}`,
-    `Model start: ${ms(loadMs)}, engine: ${tracker!.backend}`,
+    `Model start: ${ms(loadMs)}, mask: ${engine!.maskSize}`,
     `Video: ${c.sourceSize} ${c.codec} ${c.fps.toFixed(1)} fps, used at ${c.width}x${c.height}`,
     navigator.userAgent,
   ].join('\n');
@@ -478,33 +437,73 @@ $('file').addEventListener('change', (e) => {
   if (file) void choose(file);
 });
 
+$('mode').addEventListener('change', (e) => {
+  const value = (e.currentTarget as HTMLSelectElement).value;
+  if (!isMode(value)) return;
+  mode = value;
+  try {
+    localStorage.setItem(MODE_KEY, mode);
+  } catch {
+    /* Private browsing. */
+  }
+  exclusive(prepare).catch((err) => fail(err, 'The model did not start'));
+});
+
+// ---- Self-test --------------------------------------------------------------------------------------------------
+
+function showResults(now = ''): void {
+  const done = describe(savedResults());
+  $('testText').textContent = [done, now].filter(Boolean).join('\n\n') || 'Three ways of running the tracker, about 85 MB to download.';
+  report = `Censor self-test ${VERSION}\n${done}\n${navigator.userAgent}`;
+  $<HTMLButtonElement>('testCopy').disabled = !done;
+}
+
+function openSelfTest(crash: string | null): void {
+  const [, at, where] = crash?.match(/^selftest:(\w+):(.*)$/) ?? [];
+  if (isMode(at ?? null)) saveResult(at as Mode, `closed by Safari while ${where}`);
+  const only = params.get('selftest');
+  const left = () => (isMode(only) ? !savedResults()[only] : Object.keys(savedResults()).length < Object.keys(MODES).length);
+  const go = $<HTMLButtonElement>('testGo');
+  const refresh = () => {
+    showResults();
+    go.textContent = !left() ? 'Run again' : at ? 'Continue' : 'Start';
+    status(left() ? 'Self-test' : 'Self-test done');
+  };
+  go.addEventListener('click', async () => {
+    if (!left()) clearResults();
+    go.disabled = true;
+    status('Self-test running');
+    await selfTest(only, showResults);
+    go.disabled = false;
+    refresh();
+  });
+  $('testCopy').addEventListener('click', (e) => void copy(e.currentTarget as HTMLElement));
+  show('test');
+  refresh();
+}
+
+// ---- Start ------------------------------------------------------------------------------------------------------
+
 const crashed = lastCrash();
 (async () => {
-  const backend = await pickBackend();
-  if (!backend) {
-    return fail(
-      'This browser has no WebGPU, which the tracker needs. On iPhone it comes with iOS 26 or later: check Settings, General, Software Update.',
-      'This browser cannot run the tracker',
-    );
-  }
   if (!('Suspending' in WebAssembly)) {
     return fail(
       'The tracker needs iOS 27 or later (or a current Chrome or Edge on a computer). On older versions Safari runs out of memory and crashes. Check Settings, General, Software Update.',
       'This phone needs a newer iOS',
     );
   }
+  if (params.has('selftest')) return openSelfTest(crashed);
   if (typeof VideoDecoder === 'undefined') return fail('This browser cannot read video frames (no WebCodecs).', 'This browser cannot run the tracker');
   show('model');
-  const go = () => prepare(backend).catch((e) => fail(e, 'The model did not start'));
-  $('download').addEventListener('click', go);
-  $('testCopy').addEventListener('click', (e) => void copy(e.currentTarget as HTMLElement));
+  $('download').addEventListener('click', () => exclusive(prepare).catch((e) => fail(e, 'The model did not start')));
   if (crashed) {
-    report = `Censor 0.2 crashed while ${crashed}\n${navigator.userAgent}`;
+    report = `Censor ${VERSION} crashed while ${crashed}\n${navigator.userAgent}`;
     $('crash').hidden = false;
     $('crashText').textContent = `Last time, Safari closed the page while ${crashed}. Copy the details, or try again.`;
     $('crashCopy').addEventListener('click', (e) => void copy(e.currentTarget as HTMLElement));
     $('download').textContent = 'Try again';
     status('Stopped last time');
-  } else if (await modelsAreCached()) void go();
-  else status('Model needed');
+  } else if (await isDownloaded(mode)) {
+    await prepare().catch((e) => fail(e, 'The model did not start'));
+  } else status('Model needed');
 })().catch((e) => fail(e));

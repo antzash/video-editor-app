@@ -4,3 +4,4 @@ node_modules
 *.mov
 *.m4v
 *.webm
+public/engine

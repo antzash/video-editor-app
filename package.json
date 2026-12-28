@@ -4,13 +4,13 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "node scripts/copy-engine.mjs && vite",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build"
+    "build": "tsc --noEmit && node scripts/copy-engine.mjs && vite build"
   },
   "dependencies": {
-    "mediabunny": "^1.66.8",
-    "onnxruntime-web": "^1.31.1"
+    "@mediapipe/tasks-vision": "1.5.0",
+    "mediabunny": "^1.66.8"
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.74",

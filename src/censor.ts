@@ -1,25 +1,16 @@
 /** Turns the tracker's masks into the censored picture. */
-import { MASK } from './tracker';
+
+/** Masks are kept as MASK x MASK cells stretched over the frame. */
+export const MASK = 256;
 
 export interface FrameMasks {
-  /** Logits x 8, clamped to a byte; null when the person was not found. */
+  /** Above 0 inside the person, up to 127; below 0 outside, down to -127. Null when not found. */
   a: Int8Array | null;
   b: Int8Array | null;
 }
 export interface Look { style: 'mosaic' | 'solid'; margin: number; outlines: boolean }
 
 export const COLORS = { a: [255, 107, 74], b: [82, 196, 255] } as const;
-
-export function pack(logits: Float32Array, score: number): Int8Array | null {
-  if (score <= 0) return null;
-  const out = new Int8Array(logits.length);
-  let any = false;
-  for (let i = 0; i < logits.length; i++) {
-    out[i] = Math.max(-127, Math.min(127, Math.round(logits[i] * 8)));
-    if (out[i] > 0) any = true;
-  }
-  return any ? out : null;
-}
 
 /** Grows a mask by r cells: the largest value in a (2r+1) square, one axis at a time. */
 function grow(src: Int8Array, r: number): Int8Array {
@@ -46,7 +37,7 @@ export function hideMask(m: FrameMasks, margin: number): Int8Array | null {
   const grown = grow(m.a, margin);
   if (!m.b || margin === 0) return grown;
   const out = grown.slice();
-  for (let i = 0; i < out.length; i++) if (m.b[i] > 16 && m.a[i] < -24) out[i] = m.a[i];
+  for (let i = 0; i < out.length; i++) if (m.b[i] > 64 && m.a[i] < -64) out[i] = m.a[i];
   return out;
 }
 
