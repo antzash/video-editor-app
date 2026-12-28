@@ -73,7 +73,7 @@ export class Engine {
   private constructor(private tracker: MaskTracker, readonly mode: Mode) {}
 
   static async create(model: Uint8Array, mode: Mode): Promise<Engine> {
-    const files = await FilesetResolver.forMaskTracker(new URL('./engine', document.baseURI).href, true);
+    const files = await FilesetResolver.forMaskTracker(new URL('./engine', document.baseURI).href);
     const tracker = await MaskTracker.createFromOptions(files, {
       baseOptions: { modelAssetBuffer: model, delegate: MODES[mode].delegate },
       maskType: 'OBJECT_MASKS',

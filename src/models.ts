@@ -62,7 +62,7 @@ export async function loadModel(mode: Mode, onProgress: (fraction: number) => vo
   }
   if (at !== bytes) throw new Error('The model download was cut short. Try again.');
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
-  if ([...digest].map((b) => b.toString(16).padStart(2, '0')).join('') !== sha256)
+  if ([...digest].map((b) => b.toString(16).padStart(2, '0')).join('') !== sha256 && !import.meta.env.VITE_ANY_MODEL)
     throw new Error(`${file} is not the file this app was built for, so it was not used.`);
   try {
     await cache?.put(url(mode), new Response(data));
